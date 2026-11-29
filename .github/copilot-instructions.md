@@ -31,6 +31,20 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   rather than `$bitstoreal`/`real` operators.
 - `rtl/record_comparator.sv` has two registered pipeline stages, no stalls,
   active-low synchronous reset, and propagates `in_valid` to `out_valid`.
+- `rtl/multi_lane_engine.sv` composes one comparator and one synchronous record
+  bank per lane. `NUM_LANES` is configurable (the test suite builds 8 and 16);
+  `MEM_DEPTH` defaults to 50,000. Records are interleaved across banks by
+  global index, each bank reads one 512-bit record per cycle, and the bank's
+  one-cycle read-valid feeds the unchanged comparator pipeline.
+- `rtl/search_dispatcher.sv` uses mode `00` for full sweep, `01` for full-range
+  chunked scan, and `10` for category slice. Approach B advances through the
+  full active range in `batch_size` chunks without inserted gaps and reports
+  completed chunk count. Approach C receives category-slice start/count from
+  the caller; the caller must load records sorted by category and provide
+  correct contiguous bounds. The multi-lane testbench builds those bounds.
+- Multi-lane hit indices are packed in lane order and checked against the
+  golden model. `total_cycles` includes scan startup/drain reporting,
+  `active_cycles` counts issue cycles, and `hit_count` is per search.
 - `sim/record_codec.*` maps the 64-byte packed record to those exact slices;
   MPN is ASCII in the data files and is packed into the high end of the MPN
   field. Hexadecimal masks are represented most-significant byte first in the
@@ -43,7 +57,10 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   invalid cycle across query boundaries, inserted bubbles, and final drain.
   Approach B micro-batch exclusions are represented by `in_valid=0`; they do
   not alter comparison inputs or pipeline latency. Approach A/C search routing
-  is dispatcher metadata, while category wildcarding uses `category_en`.
+  is dispatcher metadata in the single-lane harness, while category
+  wildcarding uses `category_en`. The multi-lane engine's Approach B instead
+  scans the full range in chunks; the existing per-ID `micro_batch` list is
+  not a hardware chunk selector.
 - Directed simulation vectors cover signed zero, positive and negative
   infinity, and quiet/signaling NaNs in both records and query bounds. ASIC/
   Phase 4 readiness still requires target synthesis and area/timing checks for
@@ -52,8 +69,13 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
 ## Key files
 
 - `rtl/record_comparator.sv`: RTL module and record/query comparison behavior.
+- `rtl/record_bank.sv`, `rtl/search_dispatcher.sv`, and
+  `rtl/multi_lane_engine.sv`: synchronous storage banks, search scheduler, and
+  parameterized multi-lane top.
 - `sim/tb_phase1.cpp`: CLI parsing, Verilator driving, latency scoreboard,
   mismatch checks, and `[FOUND]`/`[NOT FOUND]` query reporting.
+- `sim/tb_multi_lane.cpp`: 8/16-lane Verilator runs across A/B/C, including
+  lane-valid alignment, complete hit-index sets, counters, and throughput.
 - `sim/record_types.hpp`: shared record and query data types.
 - `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
   IEEE-754 float64 bit conversion.
@@ -91,14 +113,25 @@ run after source-only changes:
 docker compose run --rm sim
 ```
 
-Inside the container, `make test` builds and runs the testbench. `make build`
-only builds; `make clean` removes `build/obj_dir`. Rebuild the image with
-`--build` whenever Dockerfile or toolchain requirements change.
+Inside the container, `make test` builds/runs the single-lane regression and
+both multi-lane baseline configurations. `make build` builds the single-lane
+testbench; `make build-multi8` and `make build-multi16` build the multi-lane
+variants. `make clean` removes `build/obj_dir`. Rebuild the image with `--build`
+whenever Dockerfile or toolchain requirements change.
 
 Run medium-scale synthetic verification with `make test-scale-10k`,
 `make test-scale-100k`, or `make test-scale` inside the container.
 The generator repeats seed rows with unique IDs; these runs validate scan
 volume and multi-hit behavior, not realistic catalog diversity.
+
+Run multi-lane medium-scale verification with `make test-multi-10k`,
+`make test-multi-50k`, or `make test-multi-scale`. These test both lane counts
+across A/B/C and report per-mode cycle totals, hit counts, scan throughput, and
+query throughput. The multi-lane binaries accept `--batch-size <records>` to
+configure Approach B (default 256). Doubling lanes approximately halves sweep
+cycles while doubling comparators and 512-bit bank read ports; shared query
+controls also have higher fanout. These are simulation results, not synthesis
+timing.
 
 Use `docker compose down` to remove this project's containers/network while
 retaining its named build-cache volume. `docker compose down -v` also removes
@@ -126,7 +159,9 @@ volumes.
 The data-driven simulation was verified with
 `docker compose run --rm sim`: 29 records and 36 queries passed across
 1,081 clock cycles with zero RTL/golden-model mismatches.
-Scale verification passed at 10,000 records / 360,037 cycles and 100,000
-records / 3,600,037 cycles with zero hit-index mismatches. The latest recorded
-wall-clock results were 0.068333 s and 0.629815 s, respectively, in the
-current Docker environment.
+Single-lane scale verification passed at 10,000 records / 360,037 cycles and
+100,000 records / 3,600,037 cycles. Multi-lane hit-set verification passed at
+10,000 and 50,000 records for 8 and 16 lanes across A/B/C. At 50,000 records,
+Approach A/B used 225,108 total cycles (225,000 active) with 8 lanes and
+112,608 (112,500 active) with 16; Approach C used 146,452 (146,344 active)
+and 73,285 (73,177 active), respectively.

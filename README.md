@@ -38,7 +38,8 @@ docker compose run --build --rm sim
 testbench, runs the simulation, and exits with status `0` with zero
 mismatches against the golden model. The current sample corpus reports
 `[FOUND]` and `[NOT FOUND]` query results and passes 29 records across 36
-queries (1,081 clock cycles).
+queries (1,081 clock cycles), followed by successful 8-lane and 16-lane
+multi-mode regressions.
 
 ## Step 3: Run incremental tests without rebuilding the image
 
@@ -79,6 +80,48 @@ record-query checks/s, 57.16 queries/s). All 36 query hit-index sets matched
 the golden model at both sizes. Timing is specific to the host and Docker
 environment.
 
+Run the multi-lane scale checks for all three scheduling modes:
+
+```sh
+docker compose run --rm sim make test-multi-scale
+```
+
+This runs 10,000- and 50,000-record datasets on both 8- and 16-lane
+configurations. `make test-multi-10k` and `make test-multi-50k` select one
+scale. The multi-lane testbench runs every query in Approach A (full range),
+Approach B (full range divided into configurable chunks; default 256 records,
+with no inserted gaps), and Approach C. C++ sorts the in-memory load by
+category and supplies the contiguous category slice bounds; wildcard-category
+queries use the full range. The existing per-record `micro_batch` list remains
+a software-dispatcher feature and is not the hardware chunk selector. The
+multi-lane binaries accept `--batch-size <records>` to override the 256-record
+default for Approach B.
+
+The RTL uses one synchronous 512-bit record bank per lane, interleaved by
+record index. Each bank has one-cycle read latency, followed by the unchanged
+two-stage comparator. Hit indices are returned as per-lane packed indices.
+`active_cycles` counts scan issue cycles; `total_cycles` includes the pipeline
+drain and completion-report tail; `hit_count` and `batches_completed` reset
+for each search. The 8-lane and 16-lane builds verify each lane's `out_valid`
+alignment every cycle and compare complete hit-index sets.
+
+Latest multi-lane verification passed with zero hit-set mismatches:
+
+| Records | Lanes | Approach A/B cycles (active) | Approach C cycles (active) |
+| ---: | ---: | ---: | ---: |
+| 29 | 8 | 252 (144) | 213 (105) |
+| 29 | 16 | 180 (72) | 167 (59) |
+| 10,000 | 8 | 45,108 (45,000) | 29,386 (29,278) |
+| 10,000 | 16 | 22,608 (22,500) | 14,752 (14,644) |
+| 50,000 | 8 | 225,108 (225,000) | 146,452 (146,344) |
+| 50,000 | 16 | 112,608 (112,500) | 73,285 (73,177) |
+
+These are simulated cycle counts, not post-synthesis timing. Doubling lanes
+roughly halves sweep cycles while doubling comparator instances and 512-bit
+bank read ports, and increases fanout on shared query controls. Category
+slicing saves cycles when the queried category is a small contiguous range;
+the host must keep records category-sorted and supply correct slice bounds.
+
 After the build cache has been initialized, the testbench also accepts
 alternate input paths:
 
@@ -116,9 +159,10 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
 - C++ verification is split into `sim/record_codec.*` for record packing and
   float bit conversion, `sim/data_loader.*` for CSV/JSONL input,
   `sim/golden_model.*` for reference matching, `sim/verification_report.*` for
-  hit-index diagnostics and benchmark summaries, and `sim/tb_phase1.cpp` for
-  Verilator driving and cycle-scoreboard collection. `--scale-gen count` uses
-  the selected records CSV (the default component corpus) as deterministic
+  hit-index diagnostics and benchmark summaries, `sim/tb_phase1.cpp` for the
+  single-lane scoreboard, and `sim/tb_multi_lane.cpp` for multi-lane,
+  per-mode hit-set and lane-valid verification. `--scale-gen count` uses the
+  selected records CSV (the default component corpus) as deterministic
   synthetic templates.
 
 ## Phase 2 comparison behavior and implementation notes
@@ -133,9 +177,9 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
 - `sim/golden_model.cpp` applies the same checks. The testbench drives the
   query ports directly; Approach B micro-batch exclusions are represented by
   `in_valid=0`, preserving the fixed pipeline schedule. Approach A/C dispatcher
-  routing remains software metadata; category wildcard behavior is controlled
-  by `category_en`, while category slice selection itself is not a separate
-  RTL port.
+  routing in the single-lane harness remains software metadata. The
+  multi-lane top accepts explicit category slice start/count bounds; its
+  caller provides those bounds from category-sorted records.
 - Floating-point ranges use bitwise IEEE-754 ordering logic rather than
   `$bitstoreal`/`real` operators, with NaN values rejected and inclusive range
   endpoints. Directed vectors cover signed zeros, infinities, quiet/signaling
