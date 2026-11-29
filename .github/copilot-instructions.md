@@ -17,11 +17,18 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
     parameters, respectively.
   - Bits `[495:384]`: 14-byte MPN.
   - Bits `[511:496]`: 16-bit category.
-- Query criteria are separate inputs. Category, SKU, and supplier compare
-  exactly. MPN and flags use masked equality:
-  `(record & mask) == (query & mask)`.
-- Each float parameter must be within its query's inclusive min/max range.
-  NaN comparisons do not match.
+- Query criteria are separate inputs. `category_en`, `sku_en`,
+  `supplier_en`, and `param0_en`/`param1_en`/`param2_en` disable their
+  respective checks when low. MPN and flags use masked equality:
+  `(record & mask) == (query & mask)`; zero masks pass as don't-care.
+- SKU comparison is exact 32-bit equality; there is no SKU-prefix mask port.
+  With `dual_hit_en`, the part-number condition is
+  `((|mpn_mask) && mpn_match) || (sku_en && sku_match)`, so zero MPN mask
+  disables the MPN candidate in dual-hit mode. Category, supplier, flags, and
+  enabled ranges remain ANDed with this condition.
+- Each enabled float parameter must be within its query's inclusive min/max
+  range. NaN comparisons do not match. RTL uses bitwise IEEE-754 ordering
+  rather than `$bitstoreal`/`real` operators.
 - `rtl/record_comparator.sv` has two registered pipeline stages, no stalls,
   active-low synchronous reset, and propagates `in_valid` to `out_valid`.
 - `sim/record_codec.*` maps the 64-byte packed record to those exact slices;
@@ -32,12 +39,15 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   transfers the previous stage-1 result to the output while capturing the
   current input comparison in stage 1. Check valid and match every cycle,
   including query boundaries, inserted bubbles, and final drain.
-- Phase 1 RTL has no category/supplier enables, SKU prefix mask, or dual-hit
-  mode. The golden model handles dispatcher semantics, and the testbench maps
-  each record/query pair to effective strict-RTL inputs. These tests validate
-  golden query outcomes and pipeline alignment, not hardware support for
-  wildcard/slice, SKU-prefix, or MPN-or-SKU behavior. Carry those controls into
-  the next RTL phase.
+- The testbench drives the Phase 2 ports directly and checks every valid and
+  invalid cycle across query boundaries, inserted bubbles, and final drain.
+  Approach B micro-batch exclusions are represented by `in_valid=0`; they do
+  not alter comparison inputs or pipeline latency. Approach A/C search routing
+  is dispatcher metadata, while category wildcarding uses `category_en`.
+- Directed simulation vectors cover signed zero, positive and negative
+  infinity, and quiet/signaling NaNs in both records and query bounds. ASIC/
+  Phase 4 readiness still requires target synthesis and area/timing checks for
+  the 64-bit IEEE-754 comparator.
 
 ## Key files
 
@@ -52,10 +62,11 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
 - `sim/golden_model.hpp` / `sim/golden_model.cpp`: software match evaluation.
 - `sim/verification_report.hpp` / `sim/verification_report.cpp`: hit-index
   set diagnostics and throughput reporting.
-- `data/records_components.csv`: 24 synthetic component records and the seed data
-  for medium-scale generated runs.
+- `data/records_components.csv`: 29 synthetic component records and the seed data
+  for medium-scale generated runs. Parameter values may use decimal text or
+  `bits:` followed by 16 hexadecimal IEEE-754 bits.
 - `data/queries.jsonl`: found/not-found query corpus, including exact,
-  inclusive-boundary, masked, and mismatch cases.
+  inclusive-boundary, masked, mismatch, signed-zero, infinity, and NaN cases.
 - `Makefile`: local build/test/clean targets.
 - `Dockerfile`: multi-stage Ubuntu 24.04 image, Verilator toolchain, and
   nlohmann JSON header dependency.
@@ -113,9 +124,9 @@ volumes.
   verification clearly instead of claiming it passed.
 
 The data-driven simulation was verified with
-`docker compose run --build --rm sim`: 24 records and 20 queries passed across
-501 clock cycles with zero RTL/golden-model mismatches.
-Scale verification passed at 10,000 records / 200,021 cycles and 100,000
-records / 2,000,021 cycles with zero hit-index mismatches. The latest recorded
-wall-clock results were 0.034688 s and 0.315853 s, respectively, in the
+`docker compose run --rm sim`: 29 records and 36 queries passed across
+1,081 clock cycles with zero RTL/golden-model mismatches.
+Scale verification passed at 10,000 records / 360,037 cycles and 100,000
+records / 3,600,037 cycles with zero hit-index mismatches. The latest recorded
+wall-clock results were 0.068333 s and 0.629815 s, respectively, in the
 current Docker environment.

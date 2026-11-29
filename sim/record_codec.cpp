@@ -33,6 +33,44 @@ std::uint64_t double_to_bits(double value) {
     return bits;
 }
 
+double bits_to_double(std::uint64_t bits) {
+    static_assert(sizeof(double) == sizeof(std::uint64_t));
+    static_assert(std::numeric_limits<double>::is_iec559,
+                  "The simulator requires IEEE-754 float64 doubles");
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+bool fp64_is_nan_bits(std::uint64_t bits) {
+    constexpr std::uint64_t kExponentMask = 0x7FF0000000000000ULL;
+    constexpr std::uint64_t kFractionMask = 0x000FFFFFFFFFFFFFULL;
+    return (bits & kExponentMask) == kExponentMask &&
+           (bits & kFractionMask) != 0;
+}
+
+bool fp64_le_bits(std::uint64_t left_bits, std::uint64_t right_bits) {
+    constexpr std::uint64_t kSignMask = 0x8000000000000000ULL;
+    constexpr std::uint64_t kMagnitudeMask = 0x7FFFFFFFFFFFFFFFULL;
+
+    if (fp64_is_nan_bits(left_bits) || fp64_is_nan_bits(right_bits)) {
+        return false;
+    }
+
+    const auto left_magnitude = left_bits & kMagnitudeMask;
+    const auto right_magnitude = right_bits & kMagnitudeMask;
+    if (left_magnitude == 0 && right_magnitude == 0) {
+        return true;
+    }
+    if ((left_bits & kSignMask) != (right_bits & kSignMask)) {
+        return (left_bits & kSignMask) != 0;
+    }
+    if ((left_bits & kSignMask) == 0) {
+        return left_magnitude <= right_magnitude;
+    }
+    return left_magnitude >= right_magnitude;
+}
+
 PackedRecord pack_record(const Record& record) {
     PackedRecord bytes{};
     store_le(bytes, kSupplierOffset, record.supplier_id, 2);

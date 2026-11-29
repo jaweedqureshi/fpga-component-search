@@ -1,5 +1,7 @@
 #include "data_loader.hpp"
 
+#include "record_codec.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -184,6 +186,18 @@ bool json_wildcard(const Json& object, const char* key,
             value.get<std::string>() == "*");
 }
 
+bool json_bool_or_default(const Json& object, const std::string& key,
+                          bool default_value) {
+    if (!object.contains(key)) {
+        return default_value;
+    }
+    const auto& value = object.at(key);
+    if (!value.is_boolean()) {
+        throw std::runtime_error(key + " must be boolean");
+    }
+    return value.get<bool>();
+}
+
 std::string json_string(const Json& object, const char* key) {
     const auto& value = object.at(key);
     if (!value.is_string()) {
@@ -192,12 +206,46 @@ std::string json_string(const Json& object, const char* key) {
     return value.get<std::string>();
 }
 
+std::uint64_t parse_fp64_bits(const std::string& token,
+                              const std::string& field) {
+    if (token.size() != 21 || token.rfind("bits:", 0) != 0) {
+        throw std::runtime_error(
+            field + " bit pattern must use bits: followed by 16 hex digits");
+    }
+    std::size_t parsed = 0;
+    const auto bits = std::stoull(token.substr(5), &parsed, 16);
+    if (parsed != 16) {
+        throw std::runtime_error(field + " has an invalid bit pattern");
+    }
+    return bits;
+}
+
 double json_double(const Json& object, const std::string& key) {
     const auto& value = object.at(key);
+    if (value.is_string()) {
+        const auto token = value.get<std::string>();
+        if (token.rfind("bits:", 0) == 0) {
+            return bits_to_double(parse_fp64_bits(token, key));
+        }
+    }
     if (!value.is_number()) {
-        throw std::runtime_error(key + " must be numeric");
+        throw std::runtime_error(
+            key + " must be numeric or a bits:<16-hex-digits> string");
     }
     return value.get<double>();
+}
+
+double csv_double(const std::string& text, const std::string& field) {
+    const auto value = trim(text);
+    if (value.rfind("bits:", 0) == 0) {
+        return bits_to_double(parse_fp64_bits(value, field));
+    }
+    std::size_t parsed = 0;
+    const double result = std::stod(value, &parsed);
+    if (parsed != value.size()) {
+        throw std::runtime_error("invalid floating parameter for " + field);
+    }
+    return result;
 }
 
 }  // namespace
@@ -255,11 +303,8 @@ std::vector<Record> load_records_csv(const std::string& path) {
             record.supplier_id = static_cast<std::uint16_t>(supplier);
             record.flags = hex_array<18>(fields[5], "flags_hex");
             for (std::size_t i = 0; i < record.params.size(); ++i) {
-                std::size_t parsed = 0;
-                record.params[i] = std::stod(fields[6 + i], &parsed);
-                if (parsed != fields[6 + i].size()) {
-                    throw std::runtime_error("invalid floating parameter");
-                }
+                record.params[i] =
+                    csv_double(fields[6 + i], "param" + std::to_string(i));
             }
             records.push_back(std::move(record));
         } catch (const std::exception& error) {
@@ -327,25 +372,38 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
                 json.at("search_mode").is_string()) {
                 query.search_mode = json.at("search_mode").get<std::string>();
             }
-            query.category_wildcard =
+            const bool category_wildcard =
                 json_wildcard(json, "category_query", "wildcard");
-            if (!query.category_wildcard) {
+            query.category_en =
+                json_bool_or_default(json, "category_en", !category_wildcard);
+            if (category_wildcard && query.category_en) {
+                throw std::runtime_error(
+                    "category_en cannot be true with a wildcard category_query");
+            }
+            if (!category_wildcard) {
                 query.category_query = json_u16(json, "category_query");
             }
-            query.supplier_wildcard =
+            const bool supplier_wildcard =
                 json_wildcard(json, "supplier_query", "wildcard");
-            if (!query.supplier_wildcard) {
+            query.supplier_en =
+                json_bool_or_default(json, "supplier_en", !supplier_wildcard);
+            if (supplier_wildcard && query.supplier_en) {
+                throw std::runtime_error(
+                    "supplier_en cannot be true with a wildcard supplier_query");
+            }
+            if (!supplier_wildcard) {
                 query.supplier_query = json_u16(json, "supplier_query");
             }
-            query.sku_wildcard =
+            const bool sku_wildcard =
                 json_wildcard(json, "sku_query", "wildcard");
-            if (query.sku_wildcard) {
-                query.sku_mask = 0;
-            } else {
+            query.sku_en =
+                json_bool_or_default(json, "sku_en", !sku_wildcard);
+            if (sku_wildcard && query.sku_en) {
+                throw std::runtime_error(
+                    "sku_en cannot be true with a wildcard sku_query");
+            }
+            if (!sku_wildcard) {
                 query.sku_query = json_hex_u32(json, "sku_query");
-                if (json.contains("sku_mask")) {
-                    query.sku_mask = json_hex_u32(json, "sku_mask");
-                }
             }
             query.mpn_query = parse_mpn(json_string(json, "mpn_query"),
                                         "mpn_query");
@@ -358,7 +416,13 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
                 const std::string index = std::to_string(i);
                 query.param_min[i] = json_double(json, "param" + index + "_min");
                 query.param_max[i] = json_double(json, "param" + index + "_max");
-                if (query.param_min[i] > query.param_max[i]) {
+                query.param_en[i] = json_bool_or_default(
+                    json, "param" + index + "_en", true);
+                const auto min_bits = double_to_bits(query.param_min[i]);
+                const auto max_bits = double_to_bits(query.param_max[i]);
+                if (!fp64_is_nan_bits(min_bits) &&
+                    !fp64_is_nan_bits(max_bits) &&
+                    !fp64_le_bits(min_bits, max_bits)) {
                     throw std::runtime_error("param" + index +
                                              " minimum exceeds maximum");
                 }
@@ -368,12 +432,8 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
                 throw std::runtime_error("expect_found must be boolean");
             }
             query.expect_found = expect_found.get<bool>();
-            if (json.contains("dual_hit")) {
-                if (!json.at("dual_hit").is_boolean()) {
-                    throw std::runtime_error("dual_hit must be boolean");
-                }
-                query.dual_hit = json.at("dual_hit").get<bool>();
-            }
+            query.dual_hit_en =
+                json_bool_or_default(json, "dual_hit_en", false);
             if (json.contains("micro_batch")) {
                 if (!json.at("micro_batch").is_array()) {
                     throw std::runtime_error("micro_batch must be an array");

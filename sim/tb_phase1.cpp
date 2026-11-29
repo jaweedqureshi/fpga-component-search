@@ -33,18 +33,6 @@ struct ExpectedOutput {
     std::size_t record_index = 0;
 };
 
-struct RtlInputs {
-    std::array<std::uint8_t, 14> mpn_query{};
-    std::array<std::uint8_t, 14> mpn_mask{};
-    std::uint16_t category_query = 0;
-    std::array<double, 3> param_min{};
-    std::array<double, 3> param_max{};
-    std::uint32_t sku_query = 0;
-    std::array<std::uint8_t, 18> flags_value{};
-    std::array<std::uint8_t, 18> flags_mask{};
-    std::uint16_t supplier_query = 0;
-};
-
 std::size_t parse_record_count(const std::string& value) {
     if (value.empty() ||
         !std::all_of(value.begin(), value.end(), [](unsigned char ch) {
@@ -110,7 +98,7 @@ void pack_wide(const std::uint8_t* bytes, std::size_t byte_count,
 }
 
 void drive(Vrecord_comparator& dut, const phase1::Record& record,
-           const RtlInputs& query) {
+           const phase1::Query& query, bool in_valid) {
     const auto packed_record = phase1::pack_record(record);
     pack_wide(packed_record.data(), packed_record.size(), dut.record_data);
     pack_wide(query.mpn_query.data(), query.mpn_query.size(), dut.mpn_query);
@@ -119,65 +107,23 @@ void drive(Vrecord_comparator& dut, const phase1::Record& record,
               dut.flags_value);
     pack_wide(query.flags_mask.data(), query.flags_mask.size(), dut.flags_mask);
 
+    dut.category_en = query.category_en;
     dut.category_query = query.category_query;
+    dut.param0_en = query.param_en[0];
     dut.param0_min = phase1::double_to_bits(query.param_min[0]);
     dut.param0_max = phase1::double_to_bits(query.param_max[0]);
+    dut.param1_en = query.param_en[1];
     dut.param1_min = phase1::double_to_bits(query.param_min[1]);
     dut.param1_max = phase1::double_to_bits(query.param_max[1]);
+    dut.param2_en = query.param_en[2];
     dut.param2_min = phase1::double_to_bits(query.param_min[2]);
     dut.param2_max = phase1::double_to_bits(query.param_max[2]);
+    dut.sku_en = query.sku_en;
     dut.sku_query = query.sku_query;
+    dut.supplier_en = query.supplier_en;
     dut.supplier_query = query.supplier_query;
-    dut.in_valid = 1;
-}
-
-bool mpn_matches(const phase1::Record& record, const phase1::Query& query) {
-    for (std::size_t i = 0; i < record.mpn.size(); ++i) {
-        if ((record.mpn[i] & query.mpn_mask[i]) !=
-            (query.mpn_query[i] & query.mpn_mask[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-RtlInputs effective_rtl_query(const phase1::Record& record,
-                               const phase1::Query& query) {
-    RtlInputs effective{
-        query.mpn_query, query.mpn_mask, query.category_query, query.param_min,
-        query.param_max, query.sku_query, query.flags_value, query.flags_mask,
-        query.supplier_query};
-    if (query.category_wildcard) {
-        effective.category_query = record.category_id;
-    }
-    if (query.supplier_wildcard) {
-        effective.supplier_query = record.supplier_id;
-    }
-
-    if (query.dual_hit) {
-        const bool mpn_hit = mpn_matches(record, query);
-        const bool sku_hit = phase1::sku_matches(record, query);
-        if (mpn_hit) {
-            effective.sku_query = record.sku;
-        } else if (sku_hit) {
-            effective.mpn_mask = {};
-        } else {
-            effective.sku_query = record.sku ^ 0x00000001u;
-            effective.mpn_mask = {};
-        }
-    } else if (query.sku_wildcard || query.sku_mask != 0xFFFFFFFFu) {
-        effective.sku_query =
-            phase1::sku_matches(record, query)
-                ? record.sku
-                : record.sku ^ 0x00000001u;
-    }
-    if (!query.micro_batch.empty() &&
-        std::find(query.micro_batch.begin(), query.micro_batch.end(),
-                  record.record_id) == query.micro_batch.end()) {
-        effective.sku_query = record.sku ^ 0x00000001u;
-        effective.mpn_mask = {};
-    }
-    return effective;
+    dut.dual_hit_en = query.dual_hit_en;
+    dut.in_valid = in_valid;
 }
 
 void tick(Vrecord_comparator& dut) {
@@ -259,10 +205,10 @@ int run_simulation(int argc, char** argv) {
     dut.rst_n = 1;
 
     const auto advance = [&](const phase1::Record* record,
-                             const RtlInputs* query,
+                             const phase1::Query* query,
                              const ExpectedOutput& current_expected) {
         if (record != nullptr && query != nullptr) {
-            drive(dut, *record, *query);
+            drive(dut, *record, *query, current_expected.valid);
         } else {
             dut.in_valid = 0;
         }
@@ -295,20 +241,22 @@ int run_simulation(int argc, char** argv) {
         for (std::size_t record_index = 0; record_index < records.size();
              ++record_index) {
             const auto& record = records[record_index];
-            const RtlInputs effective =
-                effective_rtl_query(record, query);
             const bool golden_match =
                 phase1::golden_match(record, query);
             if (golden_match) {
                 match_indices[query_index].expected.push_back(record_index);
             }
+            const bool batch_member =
+                query.micro_batch.empty() ||
+                std::find(query.micro_batch.begin(), query.micro_batch.end(),
+                          record.record_id) != query.micro_batch.end();
             const ExpectedOutput current{
-                true,
+                batch_member,
                 golden_match,
                 query_index,
                 record_index,
             };
-            advance(&record, &effective, current);
+            advance(&record, &query, current);
         }
         advance(nullptr, nullptr, ExpectedOutput{});
     }
