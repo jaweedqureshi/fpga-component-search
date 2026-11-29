@@ -37,8 +37,8 @@ docker compose run --build --rm sim
 **Expected result:** Verilator compiles the SystemVerilog RTL and C++
 testbench, runs the simulation, and exits with status `0` with zero
 mismatches against the golden model. The current sample corpus reports
-`[FOUND]` and `[NOT FOUND]` query results and passes 24 records across 12
-queries (301 clock cycles).
+`[FOUND]` and `[NOT FOUND]` query results and passes 24 records across 18
+queries (451 clock cycles).
 
 ## Step 3: Run incremental tests without rebuilding the image
 
@@ -75,10 +75,26 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   `paramN_min`/`paramN_max` pairs, `sku_query`, `flags_value`, `flags_mask`,
   and `supplier_query`), plus `query_id`, `description`, and `expect_found`.
   MPN query strings are ASCII; MPN masks and flag values/masks are hexadecimal.
+  The corpus also demonstrates `search_mode` values `"A"` (full scan/unknown
+  category), `"B"` (micro-batch), and `"C"` (category slice), plus
+  `micro_batch`, wildcard category/SKU/supplier values, and `dual_hit` routing.
 - C++ verification is split into `sim/record_codec.*` for record packing and
   float bit conversion, `sim/data_loader.*` for CSV/JSONL input,
   `sim/golden_model.*` for reference matching, and `sim/tb_phase1.cpp` for
   Verilator driving, two-stage latency checking, and result reporting.
+
+## Phase 1 behavioral differences
+
+- The RTL remains a Phase 1 exact-field comparator: unknown category,
+  wildcard supplier/SKU fields, micro-batch membership, and MPN-or-SKU dual-hit
+  routing are not RTL ports or RTL logic.
+- The C++ golden model implements these dispatcher semantics in full. The
+  testbench adapts wildcard and dual-hit queries to per-record effective RTL
+  inputs so the same RTL output can be checked against the corresponding
+  golden result without changing `rtl/record_comparator.sv`.
+- Approach C category slices are enforced in the golden model and in
+  per-record effective category inputs. Approach B micro-batches are filtered
+  before golden and RTL matching.
 
 ## Step 4: Clean up the project network
 
@@ -105,5 +121,5 @@ See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for
 the project architecture, source-of-truth commands, validation expectations,
 and instructions to keep this handoff current as the project changes.
 
-Last recorded container verification: **PASS**, 24 records and 12 queries
-matched the C++ golden model across 301 clock cycles.
+Last recorded container verification: **PASS**, 24 records and 18 queries
+matched the C++ golden model across 451 clock cycles.

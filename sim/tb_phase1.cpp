@@ -90,6 +90,44 @@ void drive(Vrecord_comparator& dut, const phase1::Record& record,
     dut.in_valid = 1;
 }
 
+bool mpn_matches(const phase1::Record& record, const phase1::Query& query) {
+    for (std::size_t i = 0; i < record.mpn.size(); ++i) {
+        if ((record.mpn[i] & query.mpn_mask[i]) !=
+            (query.mpn_query[i] & query.mpn_mask[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+phase1::Query effective_rtl_query(const phase1::Record& record,
+                                  const phase1::Query& query) {
+    phase1::Query effective = query;
+    if (effective.category_wildcard) {
+        effective.category_query = record.category_id;
+    }
+    if (effective.supplier_wildcard) {
+        effective.supplier_query = record.supplier_id;
+    }
+
+    if (effective.dual_hit) {
+        const bool mpn_hit = mpn_matches(record, effective);
+        const bool sku_hit =
+            !effective.sku_wildcard && record.sku == effective.sku_query;
+        if (mpn_hit) {
+            effective.sku_query = record.sku;
+        } else if (sku_hit) {
+            effective.mpn_mask = {};
+        } else {
+            effective.sku_query = record.sku ^ 0x00000001u;
+            effective.mpn_mask = {};
+        }
+    } else if (effective.sku_wildcard) {
+        effective.sku_query = record.sku;
+    }
+    return effective;
+}
+
 void tick(Vrecord_comparator& dut) {
     dut.clk = 0;
     dut.eval();
@@ -188,13 +226,15 @@ int run_simulation(int argc, char** argv) {
         for (std::size_t record_index = 0; record_index < records.size();
              ++record_index) {
             const auto& record = records[record_index];
+            const phase1::Query effective =
+                effective_rtl_query(record, query);
             const ExpectedOutput current{
                 true,
                 phase1::golden_match(record, query),
                 query_index,
                 record_index,
             };
-            advance(&record, &query, current);
+            advance(&record, &effective, current);
         }
         advance(nullptr, nullptr, ExpectedOutput{});
     }

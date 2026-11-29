@@ -70,7 +70,8 @@ std::uint64_t parse_decimal(const std::string& text, const std::string& field) {
 
 std::vector<std::uint8_t> parse_hex_bytes(std::string value,
                                           std::size_t byte_count,
-                                          const std::string& field) {
+                                          const std::string& field,
+                                          bool most_significant_first = false) {
     value = trim(value);
     if (value.size() >= 2 && value[0] == '0' &&
         (value[1] == 'x' || value[1] == 'X')) {
@@ -86,17 +87,27 @@ std::vector<std::uint8_t> parse_hex_bytes(std::string value,
 
     std::vector<std::uint8_t> bytes(byte_count, 0);
     for (std::size_t i = 0; i < value.size(); i += 2) {
-        const std::size_t end = value.size() - i;
-        const std::string pair = value.substr(end - 2, 2);
+        const std::size_t source =
+            most_significant_first ? i : value.size() - i - 2;
+        const std::string pair = value.substr(source, 2);
         std::size_t parsed = 0;
         const auto byte = std::stoul(pair, &parsed, 16);
         if (parsed != pair.size()) {
             throw std::runtime_error("invalid hexadecimal value for " + field +
                                      ": " + value);
         }
-        bytes[i / 2] = static_cast<std::uint8_t>(byte);
+        const std::size_t destination =
+            most_significant_first ? byte_count - 1 - i / 2 : i / 2;
+        bytes[destination] = static_cast<std::uint8_t>(byte);
     }
     return bytes;
+}
+
+std::array<std::uint8_t, 14> parse_mpn_mask(const std::string& value) {
+    const auto bytes = parse_hex_bytes(value, 14, "mpn_mask", true);
+    std::array<std::uint8_t, 14> result{};
+    std::copy(bytes.begin(), bytes.end(), result.begin());
+    return result;
 }
 
 template <std::size_t N>
@@ -156,6 +167,18 @@ std::uint32_t json_hex_u32(const Json& object, const char* key) {
         result |= static_cast<std::uint32_t>(bytes[i]) << (i * 8);
     }
     return result;
+}
+
+bool json_wildcard(const Json& object, const char* key,
+                   const std::string& wildcard) {
+    if (!object.contains(key)) {
+        return false;
+    }
+    const auto& value = object.at(key);
+    return value.is_string() &&
+           (value.get<std::string>() == wildcard ||
+            value.get<std::string>() == "unknown" ||
+            value.get<std::string>() == "*");
 }
 
 std::string json_string(const Json& object, const char* key) {
@@ -266,13 +289,28 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
             Query query;
             query.query_id = json_string(json, "query_id");
             query.description = json_string(json, "description");
-            query.category_query = json_u16(json, "category_query");
+            if (json.contains("search_mode") &&
+                json.at("search_mode").is_string()) {
+                query.search_mode = json.at("search_mode").get<std::string>();
+            }
+            query.category_wildcard =
+                json_wildcard(json, "category_query", "wildcard");
+            if (!query.category_wildcard) {
+                query.category_query = json_u16(json, "category_query");
+            }
+            query.supplier_wildcard =
+                json_wildcard(json, "supplier_query", "wildcard");
+            if (!query.supplier_wildcard) {
+                query.supplier_query = json_u16(json, "supplier_query");
+            }
+            query.sku_wildcard =
+                json_wildcard(json, "sku_query", "wildcard");
+            if (!query.sku_wildcard) {
+                query.sku_query = json_hex_u32(json, "sku_query");
+            }
             query.mpn_query = parse_mpn(json_string(json, "mpn_query"),
                                         "mpn_query");
-            query.mpn_mask =
-                hex_array<14>(json_string(json, "mpn_mask"), "mpn_mask");
-            query.sku_query = json_hex_u32(json, "sku_query");
-            query.supplier_query = json_u16(json, "supplier_query");
+            query.mpn_mask = parse_mpn_mask(json_string(json, "mpn_mask"));
             query.flags_value =
                 hex_array<18>(json_string(json, "flags_value"), "flags_value");
             query.flags_mask =
@@ -291,6 +329,24 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
                 throw std::runtime_error("expect_found must be boolean");
             }
             query.expect_found = expect_found.get<bool>();
+            if (json.contains("dual_hit")) {
+                if (!json.at("dual_hit").is_boolean()) {
+                    throw std::runtime_error("dual_hit must be boolean");
+                }
+                query.dual_hit = json.at("dual_hit").get<bool>();
+            }
+            if (json.contains("micro_batch")) {
+                if (!json.at("micro_batch").is_array()) {
+                    throw std::runtime_error("micro_batch must be an array");
+                }
+                for (const auto& id : json.at("micro_batch")) {
+                    if (!id.is_string()) {
+                        throw std::runtime_error(
+                            "micro_batch entries must be strings");
+                    }
+                    query.micro_batch.push_back(id.get<std::string>());
+                }
+            }
             queries.push_back(std::move(query));
         } catch (const std::exception& error) {
             throw std::runtime_error(path + ":" + std::to_string(line_number) +
