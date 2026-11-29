@@ -1,4 +1,5 @@
 VERILATOR ?= verilator
+YOSYS ?= yosys
 TARGET := build/obj_dir/Vrecord_comparator
 RTL := rtl/record_comparator.sv
 MULTI_RTL := rtl/record_comparator.sv rtl/record_bank.sv \
@@ -16,7 +17,8 @@ MULTI_HEADERS := sim/record_types.hpp sim/record_codec.hpp \
 MULTI8_TARGET := build/obj_dir/multi8/Vmulti_lane_engine
 MULTI16_TARGET := build/obj_dir/multi16/Vmulti_lane_engine
 
-.PHONY: all build build-multi8 build-multi16 lint test test-single test-multi8 \
+.PHONY: all build build-multi8 build-multi16 lint \
+	synth-check yosys-stat test test-single test-multi8 \
 	test-multi16 test-multi test-scale test-scale-10k test-scale-100k \
 	test-multi-scale test-multi-10k test-multi-50k clean
 
@@ -60,6 +62,27 @@ lint:
 		-GNUM_LANES=8 -GMEM_DEPTH=50000 $(abspath $(MULTI_RTL))
 	$(VERILATOR) --lint-only -Wall --top-module multi_lane_engine \
 		-GNUM_LANES=16 -GMEM_DEPTH=50000 $(abspath $(MULTI_RTL))
+
+synth-check:
+	@if command -v "$(YOSYS)" >/dev/null 2>&1; then \
+		set -e; \
+		echo "Yosys generic synthesis statistics: single-lane comparator"; \
+		$(YOSYS) -p 'read_verilog -sv $(RTL); hierarchy -check -top record_comparator; proc; opt; stat'; \
+		echo "Yosys generic memory statistics: 8 lanes, 50,000 records"; \
+		$(YOSYS) -p 'read_verilog -sv -defer $(MULTI_RTL); chparam -set NUM_LANES 8 -set MEM_DEPTH 50000 multi_lane_engine; hierarchy -check -top multi_lane_engine; proc; opt; memory_dff; memory_collect; stat'; \
+		echo "Yosys generic memory statistics: 16 lanes, 50,000 records"; \
+		$(YOSYS) -p 'read_verilog -sv -defer $(MULTI_RTL); chparam -set NUM_LANES 16 -set MEM_DEPTH 50000 multi_lane_engine; hierarchy -check -top multi_lane_engine; proc; opt; memory_dff; memory_collect; stat'; \
+	else \
+		echo "SKIP: Yosys is unavailable; no synthesis/resource metrics were generated."; \
+		echo "Run from the repository root on a host with Yosys installed:"; \
+		echo "  $(YOSYS) -p 'read_verilog -sv $(RTL); hierarchy -check -top record_comparator; proc; opt; stat'"; \
+		echo "  $(YOSYS) -p 'read_verilog -sv -defer $(MULTI_RTL); chparam -set NUM_LANES 8 -set MEM_DEPTH 50000 multi_lane_engine; hierarchy -check -top multi_lane_engine; proc; opt; memory_dff; memory_collect; stat'"; \
+		echo "  $(YOSYS) -p 'read_verilog -sv -defer $(MULTI_RTL); chparam -set NUM_LANES 16 -set MEM_DEPTH 50000 multi_lane_engine; hierarchy -check -top multi_lane_engine; proc; opt; memory_dff; memory_collect; stat'"; \
+		echo "Generic Yosys statistics are not vendor-specific BRAM mapping or timing reports."; \
+	fi
+
+yosys-stat:
+	docker compose run --build --rm synth
 
 test-multi8: build-multi8
 	./$(MULTI8_TARGET)

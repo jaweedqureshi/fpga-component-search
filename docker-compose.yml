@@ -14,6 +14,18 @@ services:
       - project
     init: true
 
+  synth:
+    build:
+      context: .
+      dockerfile: Dockerfile.yosys
+    working_dir: /workspace
+    command: ["make", "synth-check", "YOSYS=yosys"]
+    volumes:
+      - .:/workspace
+    networks:
+      - project
+    init: true
+
 volumes:
   verilator_build:
 

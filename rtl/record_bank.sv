@@ -12,6 +12,7 @@ module record_bank #(
     output logic                  rd_valid,
     output logic [511:0]          rd_data
 );
+    // Leave memory and read-data register unreset for synchronous RAM inference.
     (* ram_style = "block" *) logic [511:0] records [0:DEPTH-1];
 
     always_ff @(posedge clk) begin
@@ -21,6 +22,7 @@ module record_bank #(
             if (wr_en) begin
                 records[wr_addr] <= wr_data;
             end
+            // Registered data and valid reach the comparator together next cycle.
             rd_valid <= rd_en;
             if (rd_en) begin
                 rd_data <= records[rd_addr];

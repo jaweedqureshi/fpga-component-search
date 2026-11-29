@@ -53,13 +53,13 @@ module multi_lane_engine #(
     logic [NUM_LANES-1:0] bank_wr_en;
     logic [NUM_LANES-1:0] bank_rd_en;
     logic [NUM_LANES-1:0] bank_rd_valid;
-    logic [NUM_LANES-1:0][BANK_ADDR_WIDTH-1:0] bank_wr_addr;
-    logic [NUM_LANES-1:0][BANK_ADDR_WIDTH-1:0] bank_rd_addr;
-    logic [NUM_LANES-1:0][511:0] bank_rd_data;
-    logic [NUM_LANES-1:0][INDEX_WIDTH-1:0] lane_record_index;
-    logic [NUM_LANES-1:0][INDEX_WIDTH-1:0] index_at_bank;
-    logic [NUM_LANES-1:0][INDEX_WIDTH-1:0] index_after_bank;
-    logic [NUM_LANES-1:0][INDEX_WIDTH-1:0] index_after_compare;
+    logic [BANK_ADDR_WIDTH-1:0] bank_wr_addr [0:NUM_LANES-1];
+    logic [BANK_ADDR_WIDTH-1:0] bank_rd_addr [0:NUM_LANES-1];
+    logic [511:0] bank_rd_data [0:NUM_LANES-1];
+    logic [INDEX_WIDTH-1:0] lane_record_index [0:NUM_LANES-1];
+    logic [INDEX_WIDTH-1:0] index_at_bank [0:NUM_LANES-1];
+    logic [INDEX_WIDTH-1:0] index_after_bank [0:NUM_LANES-1];
+    logic [INDEX_WIDTH-1:0] index_after_compare [0:NUM_LANES-1];
     logic [INDEX_WIDTH-1:0] scan_base;
     logic [INDEX_WIDTH-1:0] scan_start;
     logic [INDEX_WIDTH-1:0] scan_end;
@@ -138,6 +138,7 @@ module multi_lane_engine #(
             .rd_data(bank_rd_data[lane])
         );
 
+        // The bank's registered output precedes the comparator's two stages.
         record_comparator comparator (
             .clk(clk),
             .rst_n(rst_n),
@@ -173,9 +174,11 @@ module multi_lane_engine #(
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            index_at_bank <= '0;
-            index_after_bank <= '0;
-            index_after_compare <= '0;
+            for (int lane = 0; lane < NUM_LANES; lane++) begin
+                index_at_bank[lane] <= '0;
+                index_after_bank[lane] <= '0;
+                index_after_compare[lane] <= '0;
+            end
         end else begin
             for (int lane = 0; lane < NUM_LANES; lane++) begin
                 if (bank_rd_en[lane]) begin

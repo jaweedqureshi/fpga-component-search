@@ -36,6 +36,11 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   `MEM_DEPTH` defaults to 50,000. Records are interleaved across banks by
   global index, each bank reads one 512-bit record per cycle, and the bank's
   one-cycle read-valid feeds the unchanged comparator pipeline.
+- `rtl/record_bank.sv` uses synchronous enabled reads/writes; the memory and
+  read-data register are not reset, preserving RAM inference. Its
+  `ram_style="block"` attribute is only a synthesis hint. One bank-read cycle
+  precedes the comparator's two registered stages, and index metadata follows
+  that same latency.
 - `rtl/search_dispatcher.sv` uses mode `00` for full sweep, `01` for full-range
   chunked scan, and `10` for category slice. Approach B advances through the
   full active range in `batch_size` chunks without inserted gaps and reports
@@ -96,8 +101,11 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
 - `Makefile`: local build/test/clean targets.
 - `Dockerfile`: multi-stage Ubuntu 24.04 image, Verilator toolchain, and
   nlohmann JSON header dependency.
+- `Dockerfile.yosys`: separate Ubuntu 24.04 Yosys image for generic synthesis
+  statistics; it does not change the simulation image.
 - `docker-compose.yml`: isolated project network and persistent named build
-  cache; no ports or backing services.
+  cache, plus isolated simulation and synthesis services; no ports or backing
+  services.
 - `.env.example`: Compose project-name setting. Keep `.env` local and ignored.
 - `README.md`: setup, test, and cleanup instructions for developers.
 
@@ -139,6 +147,10 @@ timing.
 
 Run strict RTL lint with `make lint`; this uses `verilator --lint-only -Wall`
 on the single-lane top and the 8- and 16-lane multi-lane top configurations.
+Run `make yosys-stat` or `docker compose run --build --rm synth` for generic
+Yosys statistics. `make synth-check` runs the report where Yosys is available
+or prints exact host commands when it is not. Generic statistics do not
+replace target-device BRAM/URAM mapping, utilization, or timing analysis.
 
 Use `docker compose down` to remove this project's containers/network while
 retaining its named build-cache volume. `docker compose down -v` also removes
@@ -166,6 +178,13 @@ volumes.
 The data-driven simulation was verified with
 `docker compose run --rm sim`: 29 records and 36 queries passed across
 1,081 clock cycles with zero RTL/golden-model mismatches.
+Strict `make lint` passed for the comparator and 8-/16-lane multi-lane
+configurations with zero warnings. The isolated Yosys 0.33 container parsed
+the RTL and reported one `$mem_v2` per lane. No target-specific primitive
+mapping or timing result is available.
+The generic hierarchy reports 1,358 cells for 8 lanes and 2,622 for 16 lanes.
+Yosys 0.33 needs deferred `read_verilog` plus `chparam` before `hierarchy`;
+the direct `hierarchy -chparam` sequence asserts in that packaged version.
 Single-lane scale verification passed at 10,000 records / 360,037 cycles and
 100,000 records / 3,600,037 cycles. Multi-lane hit-set verification passed at
 10,000 and 50,000 records for 8 and 16 lanes across A/B/C. At 50,000 records,

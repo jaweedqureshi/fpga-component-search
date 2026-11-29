@@ -66,6 +66,19 @@ docker compose run --rm sim make lint
 
 This uses `verilator --lint-only -Wall` without global warning suppressions.
 
+Run the optional generic synthesis and memory-cell check:
+
+```sh
+docker compose run --build --rm synth
+# or: make yosys-stat
+```
+
+The separate `synth` service builds from `Dockerfile.yosys` and installs Yosys;
+the existing `sim` service and its Verilator image remain unchanged.
+`make synth-check` runs a generic comparator report plus memory reports for
+8- and 16-lane `multi_lane_engine` configurations at depth 50,000. Its
+statistics are not a device-specific BRAM/URAM mapping or timing report.
+
 Run the medium-scale synthetic benchmarks on demand:
 
 ```sh
@@ -83,9 +96,9 @@ records repeat the 29 seed records, these runs stress scan volume and
 multi-hit handling rather than realistic catalog diversity.
 
 Latest recorded scale verification: **PASS** at 10,000 records in 360,037
-cycles (0.068333 s, 5.27 million record-query checks/s, 526.83 queries/s)
-and at 100,000 records in 3,600,037 cycles (0.629815 s, 5.72 million
-record-query checks/s, 57.16 queries/s). All 36 query hit-index sets matched
+cycles (0.070672 s, 5.09 million record-query checks/s, 509.40 queries/s)
+and at 100,000 records in 3,600,037 cycles (0.615726 s, 5.85 million
+record-query checks/s, 58.47 queries/s). All 36 query hit-index sets matched
 the golden model at both sizes. Timing is specific to the host and Docker
 environment.
 
@@ -198,6 +211,48 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   endpoints. Directed vectors cover signed zeros, infinities, quiet/signaling
   NaNs in records and bounds, and enabled inclusive endpoints. ASIC/Phase 4
   readiness still requires target synthesis and area/timing checks.
+
+## Synthesis and memory inference notes
+
+- `rtl/record_bank.sv` describes a 512-bit-wide memory with clocked writes and
+  synchronous, enabled reads. The memory array and read-data register are not
+  reset; reset only clears the valid pipeline. The existing
+  `ram_style = "block"` attribute is a synthesis hint (not a portable guarantee
+  or a requirement for simulation). Choose BRAM versus URAM with the target
+  FPGA flow and its device-specific constraints.
+- A bank read is registered for one cycle. The registered bank data/valid then
+  enter the comparator's two registered stages; `multi_lane_engine.sv` delays
+  record indices to align with the resulting three-edge issue-to-result path.
+- At the default 50,000-record depth, storage holds 25,600,000 bits (3.2 MB)
+  before implementation overhead. The 8-lane configuration uses 6,250 words
+  per bank; 16 lanes use 3,125 words per bank. Actual BRAM/URAM counts depend
+  on the device's primitive widths, depths, and packing.
+- Each lane has a 512-bit bank output and replicated query/control inputs.
+  The shared 512-bit load bus and query fields (`mpn_mask`, `flags_mask`, and
+  parameter bounds) have broad fanout across banks or comparators. Three
+  enabled float ranges evaluate six 64-bit ordering comparisons per lane in
+  the combinational match path. These buses and comparisons may affect area
+  and clock frequency; Verilator cycle counts and Yosys generic cell
+  statistics do not establish timing closure.
+- `make yosys-stat` invokes the isolated Yosys service. It uses Ubuntu 24.04's
+  Yosys 0.33 package. A direct invocation is
+  `docker compose run --build --rm synth`; no FPGA part is selected, so the
+  reports show generic `$mem_v2` inference and cell counts, not mapped
+  primitives or timing.
+
+Latest Yosys 0.33 `stat` results after `memory_dff; memory_collect`:
+
+| Lanes | Per-bank depth | `$mem_v2` cells | Generic hierarchy cells |
+| ---: | ---: | ---: | ---: |
+| 8 | 6,250 | 8 | 1,358 |
+| 16 | 3,125 | 16 | 2,622 |
+
+Yosys merged each synchronous bank read-data register into its memory cell.
+The 7 unique, non-fatal warnings (19 occurrences per elaboration) report
+unpacked lane-index/address/data arrays being lowered to registers; the record
+storage itself remains `$mem_v2`. Generic `stat` reports zero mapped memory
+bits at this stage because the memories remain abstract cells. The reported
+cell totals are not FPGA primitive counts.
 
 ## Step 4: Clean up the project network
 
