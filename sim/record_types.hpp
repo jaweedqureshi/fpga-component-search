@@ -28,6 +28,7 @@ struct Query {
     std::array<double, 3> param_min{};
     std::array<double, 3> param_max{};
     std::uint32_t sku_query = 0;
+    std::uint32_t sku_mask = 0xFFFFFFFFu;
     bool sku_wildcard = false;
     std::array<std::uint8_t, 18> flags_value{};
     std::array<std::uint8_t, 18> flags_mask{};

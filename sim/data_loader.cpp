@@ -305,8 +305,13 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
             }
             query.sku_wildcard =
                 json_wildcard(json, "sku_query", "wildcard");
-            if (!query.sku_wildcard) {
+            if (query.sku_wildcard) {
+                query.sku_mask = 0;
+            } else {
                 query.sku_query = json_hex_u32(json, "sku_query");
+                if (json.contains("sku_mask")) {
+                    query.sku_mask = json_hex_u32(json, "sku_mask");
+                }
             }
             query.mpn_query = parse_mpn(json_string(json, "mpn_query"),
                                         "mpn_query");

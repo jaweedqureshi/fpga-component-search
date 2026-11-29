@@ -112,8 +112,7 @@ phase1::Query effective_rtl_query(const phase1::Record& record,
 
     if (effective.dual_hit) {
         const bool mpn_hit = mpn_matches(record, effective);
-        const bool sku_hit =
-            !effective.sku_wildcard && record.sku == effective.sku_query;
+        const bool sku_hit = phase1::sku_matches(record, effective);
         if (mpn_hit) {
             effective.sku_query = record.sku;
         } else if (sku_hit) {
@@ -122,8 +121,12 @@ phase1::Query effective_rtl_query(const phase1::Record& record,
             effective.sku_query = record.sku ^ 0x00000001u;
             effective.mpn_mask = {};
         }
-    } else if (effective.sku_wildcard) {
-        effective.sku_query = record.sku;
+    } else if (effective.sku_wildcard ||
+               effective.sku_mask != 0xFFFFFFFFu) {
+        effective.sku_query =
+            phase1::sku_matches(record, effective)
+                ? record.sku
+                : record.sku ^ 0x00000001u;
     }
     return effective;
 }
@@ -245,8 +248,10 @@ int run_simulation(int argc, char** argv) {
     for (std::size_t i = 0; i < queries.size(); ++i) {
         const auto& query = queries[i];
         const bool found = !found_records[i].empty();
+        const bool outcome_matches = found == query.expect_found;
         std::cout << (found ? "[FOUND] " : "[NOT FOUND] ") << query.query_id
-                  << ": " << query.description;
+                  << ' ' << (outcome_matches ? "[PASS]" : "[FAIL]") << ": "
+                  << query.description;
         if (found) {
             std::cout << " (records:";
             for (const auto& record_id : found_records[i]) {
@@ -256,7 +261,7 @@ int run_simulation(int argc, char** argv) {
         }
         std::cout << '\n';
 
-        if (found != query.expect_found) {
+        if (!outcome_matches) {
             std::cerr << "Query outcome mismatch for " << query.query_id
                       << ": expected "
                       << (query.expect_found ? "[FOUND]" : "[NOT FOUND]")

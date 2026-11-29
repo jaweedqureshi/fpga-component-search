@@ -2,6 +2,12 @@
 
 namespace phase1 {
 
+bool sku_matches(const Record& record, const Query& query) {
+    return query.sku_wildcard ||
+           (record.sku & query.sku_mask) ==
+               (query.sku_query & query.sku_mask);
+}
+
 bool golden_match(const Record& record, const Query& query) {
     if (!query.micro_batch.empty()) {
         bool in_batch = false;
@@ -34,8 +40,7 @@ bool golden_match(const Record& record, const Query& query) {
                 break;
             }
         }
-        const bool sku_hit =
-            !query.sku_wildcard && record.sku == query.sku_query;
+        const bool sku_hit = sku_matches(record, query);
         if (!mpn_hit && !sku_hit) {
             return false;
         }
@@ -46,7 +51,7 @@ bool golden_match(const Record& record, const Query& query) {
                 return false;
             }
         }
-        if (!query.sku_wildcard && record.sku != query.sku_query) {
+        if (!sku_matches(record, query)) {
             return false;
         }
     }

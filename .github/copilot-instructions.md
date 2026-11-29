@@ -98,5 +98,5 @@ volumes.
   verification clearly instead of claiming it passed.
 
 The data-driven simulation was verified with
-`docker compose run --build --rm sim`: 24 records and 18 queries passed across
-451 clock cycles with zero RTL/golden-model mismatches.
+`docker compose run --build --rm sim`: 24 records and 20 queries passed across
+501 clock cycles with zero RTL/golden-model mismatches.

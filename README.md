@@ -38,7 +38,7 @@ docker compose run --build --rm sim
 testbench, runs the simulation, and exits with status `0` with zero
 mismatches against the golden model. The current sample corpus reports
 `[FOUND]` and `[NOT FOUND]` query results and passes 24 records across 18
-queries (451 clock cycles).
+queries (501 clock cycles).
 
 ## Step 3: Run incremental tests without rebuilding the image
 
@@ -74,10 +74,14 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   the RTL port names (`category_query`, `mpn_query`, `mpn_mask`, the three
   `paramN_min`/`paramN_max` pairs, `sku_query`, `flags_value`, `flags_mask`,
   and `supplier_query`), plus `query_id`, `description`, and `expect_found`.
-  MPN query strings are ASCII; MPN masks and flag values/masks are hexadecimal.
+  MPN query strings are ASCII; MPN masks, optional 32-bit `sku_mask`, and flag
+  values/masks are hexadecimal.
   The corpus also demonstrates `search_mode` values `"A"` (full scan/unknown
   category), `"B"` (micro-batch), and `"C"` (category slice), plus
   `micro_batch`, wildcard category/SKU/supplier values, and `dual_hit` routing.
+  Q13/Q14 isolate MPN-prefix-only and exact-SKU-only searches; Q18 demonstrates
+  both branches of MPN-or-SKU routing; Q19 checks masked SKU-prefix matching;
+  Q20 checks that dual-hit returns no match when both candidates miss.
 - C++ verification is split into `sim/record_codec.*` for record packing and
   float bit conversion, `sim/data_loader.*` for CSV/JSONL input,
   `sim/golden_model.*` for reference matching, and `sim/tb_phase1.cpp` for
@@ -85,16 +89,23 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
 
 ## Phase 1 behavioral differences
 
-- The RTL remains a Phase 1 exact-field comparator: unknown category,
-  wildcard supplier/SKU fields, micro-batch membership, and MPN-or-SKU dual-hit
-  routing are not RTL ports or RTL logic.
-- The C++ golden model implements these dispatcher semantics in full. The
-  testbench adapts wildcard and dual-hit queries to per-record effective RTL
-  inputs so the same RTL output can be checked against the corresponding
-  golden result without changing `rtl/record_comparator.sv`.
+- The RTL remains a Phase 1 strict-AND comparator: category and supplier are
+  exact comparisons, SKU is an exact 32-bit comparison, and there are no
+  enable, SKU-mask, or dual-hit mode ports. It does support MPN and flags
+  masks, plus inclusive parameter ranges.
+- The C++ golden model evaluates wildcard, SKU-prefix, and MPN-or-SKU
+  semantics. To check the unchanged RTL pipeline, the testbench turns each
+  record/query pair into effective inputs: wildcard category/supplier become
+  that record's values, a matching SKU prefix becomes the record's exact SKU,
+  and dual-hit routing selects inputs that represent the golden branch result.
+  Thus these cases verify the golden/dispatcher behavior and RTL pipeline
+  alignment, not hardware implementation of the new dispatcher predicates.
 - Approach C category slices are enforced in the golden model and in
   per-record effective category inputs. Approach B micro-batches are filtered
   before golden and RTL matching.
+- Carry into the next RTL phase: add the required category/supplier enable
+  behavior, masked/prefix SKU matching, and explicit MPN-or-SKU routing. The
+  current RTL has no pins or logic for those semantics.
 
 ## Step 4: Clean up the project network
 
@@ -121,5 +132,5 @@ See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for
 the project architecture, source-of-truth commands, validation expectations,
 and instructions to keep this handoff current as the project changes.
 
-Last recorded container verification: **PASS**, 24 records and 18 queries
-matched the C++ golden model across 451 clock cycles.
+Last recorded container verification: **PASS**, 24 records and 20 queries
+matched the C++ golden model across 501 clock cycles.
