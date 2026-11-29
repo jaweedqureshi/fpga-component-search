@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -266,6 +269,37 @@ std::vector<Record> load_records_csv(const std::string& path) {
     }
     if (records.empty()) {
         throw std::runtime_error("records CSV contains no records: " + path);
+    }
+    return records;
+}
+
+std::vector<Record> generate_synthetic_records(
+    std::size_t count, const std::vector<Record>& seed_records) {
+    if (count == 0) {
+        throw std::runtime_error("synthetic record count must be greater than 0");
+    }
+    if (seed_records.empty()) {
+        throw std::runtime_error("cannot generate records without seed records");
+    }
+
+    std::unordered_set<std::string> used_ids;
+    for (const auto& record : seed_records) {
+        used_ids.insert(record.record_id);
+    }
+
+    std::vector<Record> records;
+    records.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        Record record = seed_records[i % seed_records.size()];
+        if (i >= seed_records.size()) {
+            std::ostringstream record_id;
+            record_id << "SYN" << std::setw(8) << std::setfill('0') << i;
+            while (!used_ids.insert(record_id.str()).second) {
+                record_id << 'X';
+            }
+            record.record_id = record_id.str();
+        }
+        records.push_back(std::move(record));
     }
     return records;
 }

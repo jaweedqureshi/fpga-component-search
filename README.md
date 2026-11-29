@@ -37,7 +37,7 @@ docker compose run --build --rm sim
 **Expected result:** Verilator compiles the SystemVerilog RTL and C++
 testbench, runs the simulation, and exits with status `0` with zero
 mismatches against the golden model. The current sample corpus reports
-`[FOUND]` and `[NOT FOUND]` query results and passes 24 records across 18
+`[FOUND]` and `[NOT FOUND]` query results and passes 24 records across 20
 queries (501 clock cycles).
 
 ## Step 3: Run incremental tests without rebuilding the image
@@ -56,17 +56,40 @@ docker compose run --rm sim
 **Expected result:** Incremental compilation completes and the testbench
 passes with exit status `0`.
 
+Run the medium-scale synthetic benchmarks on demand:
+
+```sh
+docker compose run --rm sim make test-scale-10k
+docker compose run --rm sim make test-scale-100k
+```
+
+Or run both scale sizes with `docker compose run --rm sim make test-scale`.
+The generator repeats the loaded seed records in memory, retaining the seed
+IDs for the initial records and assigning unique IDs to generated copies.
+Each run compares every record against every query and reports wall time,
+clock cycles, record-query checks per second, query throughput, total hits,
+and up to ten matching record indices per passing query. Since generated
+records repeat the 24 seed records, these runs stress scan volume and
+multi-hit handling rather than realistic catalog diversity.
+
+Latest recorded scale verification: **PASS** at 10,000 records in 200,021
+cycles (0.034688 s, 5.77 million record-query checks/s, 576.56 queries/s)
+and at 100,000 records in 2,000,021 cycles (0.315853 s, 6.33 million
+record-query checks/s, 63.32 queries/s). All 20 query hit-index sets matched
+the golden model at both sizes. Timing is specific to the host and Docker
+environment.
+
 After the build cache has been initialized, the testbench also accepts
 alternate input paths:
 
 ```sh
 docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
-  --records data/records_digikey.csv --queries data/queries.jsonl
+  --records data/records_components.csv --queries data/queries.jsonl
 ```
 
 ## Data and verification layout
 
-- `data/records_digikey.csv` contains 24 synthetic records with the columns
+- `data/records_components.csv` contains 24 synthetic records with the columns
   `record_id, mpn, sku, category_id, supplier_id, flags_hex, param0, param1,
   param2`. MPN values are ASCII (up to 14 bytes), SKU and flags are hexadecimal,
   and category/supplier IDs are decimal.
@@ -84,8 +107,11 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   Q20 checks that dual-hit returns no match when both candidates miss.
 - C++ verification is split into `sim/record_codec.*` for record packing and
   float bit conversion, `sim/data_loader.*` for CSV/JSONL input,
-  `sim/golden_model.*` for reference matching, and `sim/tb_phase1.cpp` for
-  Verilator driving, two-stage latency checking, and result reporting.
+  `sim/golden_model.*` for reference matching, `sim/verification_report.*` for
+  hit-index diagnostics and benchmark summaries, and `sim/tb_phase1.cpp` for
+  Verilator driving and cycle-scoreboard collection. `--scale-gen count` uses
+  the selected records CSV (the default component corpus) as deterministic
+  synthetic templates.
 
 ## Phase 1 behavioral differences
 

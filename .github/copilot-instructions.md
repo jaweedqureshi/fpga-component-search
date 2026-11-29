@@ -32,6 +32,12 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   transfers the previous stage-1 result to the output while capturing the
   current input comparison in stage 1. Check valid and match every cycle,
   including query boundaries, inserted bubbles, and final drain.
+- Phase 1 RTL has no category/supplier enables, SKU prefix mask, or dual-hit
+  mode. The golden model handles dispatcher semantics, and the testbench maps
+  each record/query pair to effective strict-RTL inputs. These tests validate
+  golden query outcomes and pipeline alignment, not hardware support for
+  wildcard/slice, SKU-prefix, or MPN-or-SKU behavior. Carry those controls into
+  the next RTL phase.
 
 ## Key files
 
@@ -41,9 +47,13 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
 - `sim/record_types.hpp`: shared record and query data types.
 - `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
   IEEE-754 float64 bit conversion.
-- `sim/data_loader.hpp` / `sim/data_loader.cpp`: CSV and JSONL input loading.
+- `sim/data_loader.hpp` / `sim/data_loader.cpp`: CSV/JSONL input and in-memory
+  synthetic record generation for `--scale-gen`.
 - `sim/golden_model.hpp` / `sim/golden_model.cpp`: software match evaluation.
-- `data/records_digikey.csv`: 24 synthetic component records.
+- `sim/verification_report.hpp` / `sim/verification_report.cpp`: hit-index
+  set diagnostics and throughput reporting.
+- `data/records_components.csv`: 24 synthetic component records and the seed data
+  for medium-scale generated runs.
 - `data/queries.jsonl`: found/not-found query corpus, including exact,
   inclusive-boundary, masked, and mismatch cases.
 - `Makefile`: local build/test/clean targets.
@@ -74,6 +84,11 @@ Inside the container, `make test` builds and runs the testbench. `make build`
 only builds; `make clean` removes `build/obj_dir`. Rebuild the image with
 `--build` whenever Dockerfile or toolchain requirements change.
 
+Run medium-scale synthetic verification with `make test-scale-10k`,
+`make test-scale-100k`, or `make test-scale` inside the container.
+The generator repeats seed rows with unique IDs; these runs validate scan
+volume and multi-hit behavior, not realistic catalog diversity.
+
 Use `docker compose down` to remove this project's containers/network while
 retaining its named build-cache volume. `docker compose down -v` also removes
 that cache. Do not remove unrelated Docker resources or other projects'
@@ -100,3 +115,7 @@ volumes.
 The data-driven simulation was verified with
 `docker compose run --build --rm sim`: 24 records and 20 queries passed across
 501 clock cycles with zero RTL/golden-model mismatches.
+Scale verification passed at 10,000 records / 200,021 cycles and 100,000
+records / 2,000,021 cycles with zero hit-index mismatches. The latest recorded
+wall-clock results were 0.034688 s and 0.315853 s, respectively, in the
+current Docker environment.
