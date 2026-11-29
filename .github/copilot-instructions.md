@@ -24,16 +24,31 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   NaN comparisons do not match.
 - `rtl/record_comparator.sv` has two registered pipeline stages, no stalls,
   active-low synchronous reset, and propagates `in_valid` to `out_valid`.
-- `sim/tb_phase1.cpp` packs records and checks each output cycle against the
-  software golden model, including bubbles and pipeline drain.
+- `sim/record_codec.*` maps the 64-byte packed record to those exact slices;
+  MPN is ASCII in the data files and is packed into the high end of the MPN
+  field. Hexadecimal masks are represented most-significant byte first in the
+  files and converted to the corresponding packed bit positions.
+- The testbench models both sequential stages: on each rising edge, the RTL
+  transfers the previous stage-1 result to the output while capturing the
+  current input comparison in stage 1. Check valid and match every cycle,
+  including query boundaries, inserted bubbles, and final drain.
 
 ## Key files
 
 - `rtl/record_comparator.sv`: RTL module and record/query comparison behavior.
-- `sim/tb_phase1.cpp`: packed test vectors, C++ reference model, and cycle
-  checks.
+- `sim/tb_phase1.cpp`: CLI parsing, Verilator driving, latency scoreboard,
+  mismatch checks, and `[FOUND]`/`[NOT FOUND]` query reporting.
+- `sim/record_types.hpp`: shared record and query data types.
+- `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
+  IEEE-754 float64 bit conversion.
+- `sim/data_loader.hpp` / `sim/data_loader.cpp`: CSV and JSONL input loading.
+- `sim/golden_model.hpp` / `sim/golden_model.cpp`: software match evaluation.
+- `data/records_digikey.csv`: 24 synthetic component records.
+- `data/queries.jsonl`: found/not-found query corpus, including exact,
+  inclusive-boundary, masked, and mismatch cases.
 - `Makefile`: local build/test/clean targets.
-- `Dockerfile`: multi-stage Ubuntu 24.04 image and Verilator toolchain.
+- `Dockerfile`: multi-stage Ubuntu 24.04 image, Verilator toolchain, and
+  nlohmann JSON header dependency.
 - `docker-compose.yml`: isolated project network and persistent named build
   cache; no ports or backing services.
 - `.env.example`: Compose project-name setting. Keep `.env` local and ignored.
@@ -82,5 +97,6 @@ volumes.
 - Prefer focused tests for changed behavior. Report a blocked Docker
   verification clearly instead of claiming it passed.
 
-The initial scaffold was verified with `docker compose run --build --rm sim`:
-the testbench passed with 13 input cycles and zero golden-model mismatches.
+The data-driven simulation was verified with
+`docker compose run --build --rm sim`: 24 records and 12 queries passed across
+301 clock cycles with zero RTL/golden-model mismatches.

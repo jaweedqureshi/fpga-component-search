@@ -14,6 +14,7 @@ RUN apt-get update \
         g++ \
         git \
         make \
+        nlohmann-json3-dev \
         perl \
         python3 \
         verilator \
@@ -26,6 +27,7 @@ FROM toolchain AS build
 COPY Makefile ./
 COPY rtl/ ./rtl/
 COPY sim/ ./sim/
+COPY data/ ./data/
 
 RUN make build
 

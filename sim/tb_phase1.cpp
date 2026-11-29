@@ -1,143 +1,93 @@
 #include "Vrecord_comparator.h"
+#include "data_loader.hpp"
+#include "golden_model.hpp"
+#include "record_codec.hpp"
 #include "verilated.h"
 
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <iostream>
-#include <limits>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
-struct Record {
-    std::uint16_t category = 0x1234;
-    std::array<std::uint8_t, 14> mpn{};
-    std::array<double, 3> params{{1.0, 2.0, 3.0}};
-    std::uint32_t sku = 0x89abcdef;
-    std::array<std::uint8_t, 18> flags{};
-    std::uint16_t supplier = 0x5678;
+struct Options {
+    std::string records_path = "data/records_digikey.csv";
+    std::string queries_path = "data/queries.jsonl";
+    bool show_help = false;
 };
 
-struct Query {
-    std::uint16_t category = 0x1234;
-    std::array<std::uint8_t, 14> mpn{};
-    std::array<std::uint8_t, 14> mpn_mask{};
-    std::array<double, 3> min{{0.0, 1.0, 2.0}};
-    std::array<double, 3> max{{2.0, 3.0, 4.0}};
-    std::uint32_t sku = 0x89abcdef;
-    std::array<std::uint8_t, 18> flags_value{};
-    std::array<std::uint8_t, 18> flags_mask{};
-    std::uint16_t supplier = 0x5678;
-};
-
-struct Cycle {
-    bool valid;
-    Record record;
-    Query query;
-    std::string label;
-};
-
-struct Expected {
+struct ExpectedOutput {
     bool valid = false;
     bool match = false;
-    std::string label;
+    std::size_t query_index = 0;
+    std::size_t record_index = 0;
 };
 
-std::uint64_t double_bits(double value) {
-    static_assert(sizeof(double) == sizeof(std::uint64_t));
-    static_assert(std::numeric_limits<double>::is_iec559,
-                  "The testbench requires IEEE-754 float64 doubles");
-    std::uint64_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
+Options parse_options(int argc, char** argv) {
+    Options options;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--help" || argument == "-h") {
+            options.show_help = true;
+        } else if (argument == "--records" || argument == "--queries") {
+            if (i + 1 >= argc) {
+                throw std::runtime_error(argument + " requires a path");
+            }
+            const std::string value = argv[++i];
+            if (argument == "--records") {
+                options.records_path = value;
+            } else {
+                options.queries_path = value;
+            }
+        } else {
+            throw std::runtime_error("unknown argument: " + argument);
+        }
+    }
+    return options;
 }
 
-void store_le(std::array<std::uint8_t, 64>& bytes, std::size_t offset,
-              std::uint64_t value, std::size_t count) {
-    for (std::size_t i = 0; i < count; ++i) {
-        bytes[offset + i] = static_cast<std::uint8_t>(value >> (i * 8));
-    }
-}
-
-std::array<std::uint8_t, 64> pack_record(const Record& record) {
-    std::array<std::uint8_t, 64> bytes{};
-    store_le(bytes, 0, record.supplier, 2);
-    std::memcpy(bytes.data() + 2, record.flags.data(), record.flags.size());
-    store_le(bytes, 20, record.sku, 4);
-    for (std::size_t i = 0; i < record.params.size(); ++i) {
-        store_le(bytes, 24 + i * 8, double_bits(record.params[i]), 8);
-    }
-    std::memcpy(bytes.data() + 48, record.mpn.data(), record.mpn.size());
-    store_le(bytes, 62, record.category, 2);
-    return bytes;
+void print_usage(const char* executable) {
+    std::cout << "Usage: " << executable
+              << " [--records path] [--queries path]\n"
+              << "Defaults: data/records_digikey.csv and data/queries.jsonl\n";
 }
 
 template <std::size_t N>
-void pack_words(const std::uint8_t* bytes, std::size_t byte_count,
-                VlWide<N>& words) {
+void pack_wide(const std::uint8_t* bytes, std::size_t byte_count,
+               VlWide<N>& words) {
     for (std::size_t i = 0; i < N; ++i) {
         words[i] = 0;
     }
     for (std::size_t i = 0; i < byte_count; ++i) {
-        words[i / 4] |= static_cast<std::uint32_t>(bytes[i]) << ((i % 4) * 8);
+        words[i / 4] |=
+            static_cast<std::uint32_t>(bytes[i]) << ((i % 4) * 8);
     }
 }
 
-void set_u64(Vrecord_comparator& dut, const Query& query) {
-    dut.param0_min = double_bits(query.min[0]);
-    dut.param0_max = double_bits(query.max[0]);
-    dut.param1_min = double_bits(query.min[1]);
-    dut.param1_max = double_bits(query.max[1]);
-    dut.param2_min = double_bits(query.min[2]);
-    dut.param2_max = double_bits(query.max[2]);
-}
+void drive(Vrecord_comparator& dut, const phase1::Record& record,
+           const phase1::Query& query) {
+    const auto packed_record = phase1::pack_record(record);
+    pack_wide(packed_record.data(), packed_record.size(), dut.record_data);
+    pack_wide(query.mpn_query.data(), query.mpn_query.size(), dut.mpn_query);
+    pack_wide(query.mpn_mask.data(), query.mpn_mask.size(), dut.mpn_mask);
+    pack_wide(query.flags_value.data(), query.flags_value.size(),
+              dut.flags_value);
+    pack_wide(query.flags_mask.data(), query.flags_mask.size(), dut.flags_mask);
 
-bool golden_match(const Record& record, const Query& query) {
-    if (record.category != query.category || record.sku != query.sku ||
-        record.supplier != query.supplier) {
-        return false;
-    }
-
-    for (std::size_t i = 0; i < record.mpn.size(); ++i) {
-        if ((record.mpn[i] & query.mpn_mask[i]) !=
-            (query.mpn[i] & query.mpn_mask[i])) {
-            return false;
-        }
-    }
-
-    for (std::size_t i = 0; i < record.params.size(); ++i) {
-        if (!(record.params[i] >= query.min[i] &&
-              record.params[i] <= query.max[i])) {
-            return false;
-        }
-    }
-
-    for (std::size_t i = 0; i < record.flags.size(); ++i) {
-        if ((record.flags[i] & query.flags_mask[i]) !=
-            (query.flags_value[i] & query.flags_mask[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-void drive(Vrecord_comparator& dut, const Cycle& cycle) {
-    const auto record_bytes = pack_record(cycle.record);
-    pack_words(record_bytes.data(), record_bytes.size(), dut.record_data);
-    pack_words(cycle.query.mpn.data(), cycle.query.mpn.size(), dut.mpn_query);
-    pack_words(cycle.query.mpn_mask.data(), cycle.query.mpn_mask.size(),
-               dut.mpn_mask);
-    pack_words(cycle.query.flags_value.data(), cycle.query.flags_value.size(),
-               dut.flags_value);
-    pack_words(cycle.query.flags_mask.data(), cycle.query.flags_mask.size(),
-               dut.flags_mask);
-    dut.category_query = cycle.query.category;
-    dut.sku_query = cycle.query.sku;
-    dut.supplier_query = cycle.query.supplier;
-    set_u64(dut, cycle.query);
-    dut.in_valid = cycle.valid;
+    dut.category_query = query.category_query;
+    dut.param0_min = phase1::double_to_bits(query.param_min[0]);
+    dut.param0_max = phase1::double_to_bits(query.param_max[0]);
+    dut.param1_min = phase1::double_to_bits(query.param_min[1]);
+    dut.param1_max = phase1::double_to_bits(query.param_max[1]);
+    dut.param2_min = phase1::double_to_bits(query.param_min[2]);
+    dut.param2_max = phase1::double_to_bits(query.param_max[2]);
+    dut.sku_query = query.sku_query;
+    dut.supplier_query = query.supplier_query;
+    dut.in_valid = 1;
 }
 
 void tick(Vrecord_comparator& dut) {
@@ -149,139 +99,151 @@ void tick(Vrecord_comparator& dut) {
     dut.eval();
 }
 
-Cycle matching_cycle(const std::string& label) {
-    Cycle cycle{true, Record{}, Query{}, label};
-    for (std::size_t i = 0; i < cycle.record.mpn.size(); ++i) {
-        cycle.record.mpn[i] = static_cast<std::uint8_t>(0x30 + i);
-        cycle.query.mpn[i] = cycle.record.mpn[i];
-        cycle.query.mpn_mask[i] = 0xff;
+bool check_output(const Vrecord_comparator& dut,
+                  const ExpectedOutput& expected, std::size_t cycle,
+                  const std::vector<phase1::Record>& records,
+                  const std::vector<phase1::Query>& queries) {
+    const bool actual_valid = dut.out_valid;
+    const bool actual_match = dut.out_match;
+    if (actual_valid == expected.valid && actual_match == expected.match) {
+        return true;
     }
-    cycle.record.flags[0] = 0xa5;
-    cycle.query.flags_value[0] = 0xa5;
-    cycle.query.flags_mask[0] = 0xff;
-    cycle.record.flags[17] = 0x5a;
-    cycle.query.flags_mask[17] = 0x0f;
-    cycle.query.flags_value[17] = 0x0a;
-    return cycle;
+
+    std::cerr << "RTL/golden mismatch at cycle " << cycle;
+    if (expected.valid) {
+        std::cerr << " for query "
+                  << queries[expected.query_index].query_id << " record "
+                  << records[expected.record_index].record_id;
+    }
+    std::cerr << ": expected valid=" << expected.valid
+              << ", match=" << expected.match
+              << "; got valid=" << actual_valid
+              << ", match=" << actual_match << '\n';
+    return false;
 }
 
-std::vector<Cycle> make_vectors() {
-    std::vector<Cycle> cycles;
+int run_simulation(int argc, char** argv) {
+    const Options options = parse_options(argc, argv);
+    if (options.show_help) {
+        print_usage(argv[0]);
+        return 0;
+    }
 
-    cycles.push_back(matching_cycle("all fields match"));
+    const auto records = phase1::load_records_csv(options.records_path);
+    const auto queries = phase1::load_queries_jsonl(options.queries_path);
 
-    auto cycle = matching_cycle("masked MPN and flag differences are ignored");
-    cycle.query.mpn_mask[0] = 0x0f;
-    cycle.query.mpn[0] ^= 0xf0;
-    cycle.record.flags[17] ^= 0xf0;
-    cycles.push_back(cycle);
+    std::unordered_set<std::string> record_ids;
+    for (const auto& record : records) {
+        if (!record_ids.insert(record.record_id).second) {
+            throw std::runtime_error("duplicate record_id: " + record.record_id);
+        }
+    }
+    std::unordered_set<std::string> query_ids;
+    for (const auto& query : queries) {
+        if (!query_ids.insert(query.query_id).second) {
+            throw std::runtime_error("duplicate query_id: " + query.query_id);
+        }
+    }
 
-    cycle = matching_cycle("category mismatch");
-    cycle.record.category ^= 1;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("masked MPN mismatch");
-    cycle.record.mpn[4] ^= 1;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("parameter below inclusive range");
-    cycle.record.params[0] = cycle.query.min[0] - 0.25;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("parameter above inclusive range");
-    cycle.record.params[2] = cycle.query.max[2] + 0.25;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("SKU mismatch");
-    cycle.record.sku ^= 1;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("masked flag mismatch");
-    cycle.record.flags[0] ^= 1;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("supplier mismatch");
-    cycle.record.supplier ^= 1;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("float endpoints are inclusive");
-    cycle.record.params = cycle.query.min;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("NaN parameter does not match");
-    cycle.record.params[1] = std::numeric_limits<double>::quiet_NaN();
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("invalid input bubble");
-    cycle.valid = false;
-    cycles.push_back(cycle);
-
-    cycle = matching_cycle("match after bubble");
-    cycles.push_back(cycle);
-
-    return cycles;
-}
-
-}  // namespace
-
-int main(int argc, char** argv) {
     VerilatedContext context;
     context.commandArgs(argc, argv);
     Vrecord_comparator dut{&context};
-
     dut.rst_n = 0;
     dut.in_valid = 0;
     tick(dut);
     tick(dut);
     dut.rst_n = 1;
 
-    Expected stage1;
+    std::vector<std::vector<std::string>> found_records(queries.size());
+    ExpectedOutput stage1_expected;
+    std::size_t cycle = 0;
     std::size_t mismatches = 0;
-    const auto cycles = make_vectors();
 
-    for (const auto& cycle : cycles) {
-        drive(dut, cycle);
-        tick(dut);
-
-        const bool actual_valid = dut.out_valid;
-        const bool actual_match = dut.out_match;
-        if (actual_valid != stage1.valid ||
-            (actual_valid && actual_match != stage1.match)) {
-            std::cerr << "Mismatch for \"" << stage1.label << "\": expected "
-                      << "valid=" << stage1.valid << ", match=" << stage1.match
-                      << "; got valid=" << actual_valid
-                      << ", match=" << actual_match << '\n';
-            ++mismatches;
+    const auto advance = [&](const phase1::Record* record,
+                             const phase1::Query* query,
+                             const ExpectedOutput& current_expected) {
+        if (record != nullptr && query != nullptr) {
+            drive(dut, *record, *query);
+        } else {
+            dut.in_valid = 0;
         }
 
-        stage1 = Expected{
-            cycle.valid,
-            cycle.valid && golden_match(cycle.record, cycle.query),
-            cycle.label,
-        };
+        // The output register receives the old stage-1 result on this edge.
+        const ExpectedOutput output_expected = stage1_expected;
+        tick(dut);
+        ++cycle;
+        if (!check_output(dut, output_expected, cycle, records, queries)) {
+            ++mismatches;
+        }
+        if (dut.out_valid && dut.out_match) {
+            found_records[output_expected.query_index].push_back(
+                records[output_expected.record_index].record_id);
+        }
+        stage1_expected = current_expected;
+    };
+
+    for (std::size_t query_index = 0; query_index < queries.size();
+         ++query_index) {
+        const auto& query = queries[query_index];
+        for (std::size_t record_index = 0; record_index < records.size();
+             ++record_index) {
+            const auto& record = records[record_index];
+            const ExpectedOutput current{
+                true,
+                phase1::golden_match(record, query),
+                query_index,
+                record_index,
+            };
+            advance(&record, &query, current);
+        }
+        advance(nullptr, nullptr, ExpectedOutput{});
     }
 
-    dut.in_valid = 0;
-    tick(dut);
-    if (dut.out_valid != stage1.valid ||
-        (dut.out_valid && dut.out_match != stage1.match)) {
-        std::cerr << "Mismatch while draining the final pipeline result\n";
-        ++mismatches;
-    }
-    tick(dut);
-    if (dut.out_valid || dut.out_match) {
-        std::cerr << "Pipeline did not clear after draining\n";
-        ++mismatches;
-    }
-
+    advance(nullptr, nullptr, ExpectedOutput{});
     dut.final();
+
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        const auto& query = queries[i];
+        const bool found = !found_records[i].empty();
+        std::cout << (found ? "[FOUND] " : "[NOT FOUND] ") << query.query_id
+                  << ": " << query.description;
+        if (found) {
+            std::cout << " (records:";
+            for (const auto& record_id : found_records[i]) {
+                std::cout << ' ' << record_id;
+            }
+            std::cout << ')';
+        }
+        std::cout << '\n';
+
+        if (found != query.expect_found) {
+            std::cerr << "Query outcome mismatch for " << query.query_id
+                      << ": expected "
+                      << (query.expect_found ? "[FOUND]" : "[NOT FOUND]")
+                      << '\n';
+            ++mismatches;
+        }
+    }
+
     if (mismatches != 0) {
-        std::cerr << mismatches << " mismatch(es) across " << cycles.size()
-                  << " input cycles\n";
+        std::cerr << mismatches << " mismatch(es) across " << cycle
+                  << " clock cycles\n";
         return 1;
     }
 
-    std::cout << "PASS: " << cycles.size()
-              << " input cycles matched the C++ golden model\n";
+    std::cout << "PASS: " << records.size() << " records, " << queries.size()
+              << " queries, " << cycle
+              << " clock cycles matched the C++ golden model\n";
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run_simulation(argc, argv);
+    } catch (const std::exception& error) {
+        std::cerr << "ERROR: " << error.what() << '\n';
+        return 1;
+    }
 }

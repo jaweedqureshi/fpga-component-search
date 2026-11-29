@@ -36,7 +36,9 @@ docker compose run --build --rm sim
 
 **Expected result:** Verilator compiles the SystemVerilog RTL and C++
 testbench, runs the simulation, and exits with status `0` with zero
-mismatches against the golden model.
+mismatches against the golden model. The current sample corpus reports
+`[FOUND]` and `[NOT FOUND]` query results and passes 24 records across 12
+queries (301 clock cycles).
 
 ## Step 3: Run incremental tests without rebuilding the image
 
@@ -53,6 +55,30 @@ docker compose run --rm sim
 
 **Expected result:** Incremental compilation completes and the testbench
 passes with exit status `0`.
+
+After the build cache has been initialized, the testbench also accepts
+alternate input paths:
+
+```sh
+docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
+  --records data/records_digikey.csv --queries data/queries.jsonl
+```
+
+## Data and verification layout
+
+- `data/records_digikey.csv` contains 24 synthetic records with the columns
+  `record_id, mpn, sku, category_id, supplier_id, flags_hex, param0, param1,
+  param2`. MPN values are ASCII (up to 14 bytes), SKU and flags are hexadecimal,
+  and category/supplier IDs are decimal.
+- `data/queries.jsonl` contains one JSON object per query. Its query keys use
+  the RTL port names (`category_query`, `mpn_query`, `mpn_mask`, the three
+  `paramN_min`/`paramN_max` pairs, `sku_query`, `flags_value`, `flags_mask`,
+  and `supplier_query`), plus `query_id`, `description`, and `expect_found`.
+  MPN query strings are ASCII; MPN masks and flag values/masks are hexadecimal.
+- C++ verification is split into `sim/record_codec.*` for record packing and
+  float bit conversion, `sim/data_loader.*` for CSV/JSONL input,
+  `sim/golden_model.*` for reference matching, and `sim/tb_phase1.cpp` for
+  Verilator driving, two-stage latency checking, and result reporting.
 
 ## Step 4: Clean up the project network
 
@@ -79,5 +105,5 @@ See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for
 the project architecture, source-of-truth commands, validation expectations,
 and instructions to keep this handoff current as the project changes.
 
-Last recorded container verification: **PASS**, 13 input cycles matched the
-C++ golden model.
+Last recorded container verification: **PASS**, 24 records and 12 queries
+matched the C++ golden model across 301 clock cycles.
