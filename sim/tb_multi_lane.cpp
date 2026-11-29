@@ -1,6 +1,7 @@
 #include "Vmulti_lane_engine.h"
 #include "data_loader.hpp"
 #include "golden_model.hpp"
+#include "multi_lane_boundary_tests.hpp"
 #include "record_codec.hpp"
 #include "verilated.h"
 
@@ -30,10 +31,6 @@ struct Options {
     std::string queries_path = "data/queries.jsonl";
     std::size_t scale_gen_count = 0;
     std::uint32_t batch_size = kBatchSize;
-};
-
-struct StoredRecord {
-    phase1::Record record;
 };
 
 struct SearchResult {
@@ -166,22 +163,42 @@ void report_difference(const std::vector<std::uint32_t>& expected,
 }
 
 std::pair<std::uint32_t, std::uint32_t> category_slice(
-    const std::vector<StoredRecord>& records, const phase1::Query& query) {
+    const std::vector<phase1::Record>& records,
+    const phase1::Query& query) {
     if (!query.category_en) {
         return {0, static_cast<std::uint32_t>(records.size())};
     }
     const auto first = std::lower_bound(
         records.begin(), records.end(), query.category_query,
-        [](const StoredRecord& record, std::uint16_t category) {
-            return record.record.category_id < category;
+        [](const phase1::Record& record, std::uint16_t category) {
+            return record.category_id < category;
         });
     const auto last = std::upper_bound(
         first, records.end(), query.category_query,
-        [](std::uint16_t category, const StoredRecord& record) {
-            return category < record.record.category_id;
+        [](std::uint16_t category, const phase1::Record& record) {
+            return category < record.category_id;
         });
     return {static_cast<std::uint32_t>(first - records.begin()),
             static_cast<std::uint32_t>(last - first)};
+}
+
+std::pair<std::uint32_t, std::uint32_t> bounded_slice(
+    std::uint32_t active_record_count,
+    std::uint32_t slice_start,
+    std::uint32_t slice_count) {
+    const auto start = std::min(slice_start, active_record_count);
+    const auto count =
+        std::min(slice_count, active_record_count - start);
+    return {start, count};
+}
+
+std::uint64_t expected_active_cycles(std::uint32_t scan_start,
+                                     std::uint32_t scan_count) {
+    if (scan_count == 0) {
+        return 0;
+    }
+    return (scan_start % kLaneCount + scan_count + kLaneCount - 1) /
+           kLaneCount;
 }
 
 SearchResult run_search(Vmulti_lane_engine& dut,
@@ -199,13 +216,10 @@ SearchResult run_search(Vmulti_lane_engine& dut,
     dut.batch_size = batch_size;
     drive_query(dut, query);
 
-    const std::uint32_t scan_start =
-        mode == 2 ? slice_start : 0;
-    const std::uint32_t scan_count =
-        mode == 2 ? slice_count : record_count;
-    const auto groups =
-        (scan_start % kLaneCount + scan_count + kLaneCount - 1) /
-        kLaneCount;
+    const auto [scan_start, scan_count] =
+        mode == 2 ? bounded_slice(record_count, slice_start, slice_count)
+                  : std::pair<std::uint32_t, std::uint32_t>{0, record_count};
+    const auto groups = expected_active_cycles(scan_start, scan_count);
     const std::uint64_t cycle_limit = groups + 8;
     const auto aligned_start =
         (scan_start / kLaneCount) * kLaneCount;
@@ -261,11 +275,16 @@ SearchResult run_search(Vmulti_lane_engine& dut,
 }
 
 std::vector<std::uint32_t> expected_hits(
-    const std::vector<StoredRecord>& records, phase1::Query query) {
+    const std::vector<phase1::Record>& records,
+    phase1::Query query,
+    std::uint32_t scan_start,
+    std::uint32_t scan_count) {
     query.micro_batch.clear();
     std::vector<std::uint32_t> expected;
-    for (std::size_t index = 0; index < records.size(); ++index) {
-        if (phase1::golden_match(records[index].record, query)) {
+    const auto scan_end =
+        std::min<std::size_t>(records.size(), scan_start + scan_count);
+    for (std::size_t index = scan_start; index < scan_end; ++index) {
+        if (phase1::golden_match(records[index], query)) {
             expected.push_back(static_cast<std::uint32_t>(index));
         }
     }
@@ -273,7 +292,7 @@ std::vector<std::uint32_t> expected_hits(
 }
 
 bool run_mode_suite(Vmulti_lane_engine& dut,
-                    const std::vector<StoredRecord>& records,
+                    const std::vector<phase1::Record>& records,
                     const std::vector<phase1::Query>& queries,
                     std::uint8_t mode,
                     const char* mode_name,
@@ -291,19 +310,18 @@ bool run_mode_suite(Vmulti_lane_engine& dut,
 
         const auto [slice_start, slice_count] =
             category_slice(records, query);
-        const auto expected = expected_hits(records, query);
-        const auto result =
-            run_search(dut, query, mode,
-                       static_cast<std::uint32_t>(records.size()),
-                       slice_start, slice_count, batch_size);
-
         const std::uint32_t scan_count =
             mode == 2 ? slice_count
                       : static_cast<std::uint32_t>(records.size());
         const std::uint32_t scan_start = mode == 2 ? slice_start : 0;
-        const std::uint64_t expected_active =
-            (scan_start % kLaneCount + scan_count + kLaneCount - 1) /
-            kLaneCount;
+        const auto expected =
+            expected_hits(records, query, scan_start, scan_count);
+        const auto result =
+            run_search(dut, query, mode,
+                       static_cast<std::uint32_t>(records.size()),
+                       slice_start, slice_count, batch_size);
+        const auto expected_active =
+            expected_active_cycles(scan_start, scan_count);
         const std::uint32_t expected_batches = mode == 1
             ? (scan_count + effective_batch_size - 1) / effective_batch_size
             : 0;
@@ -365,6 +383,47 @@ bool run_mode_suite(Vmulti_lane_engine& dut,
     return summary.failures == 0;
 }
 
+bool run_approach_c_case(Vmulti_lane_engine& dut,
+                         const std::vector<phase1::Record>& records,
+                         const phase1::Query& query,
+                         const char* case_name,
+                         std::uint32_t slice_start,
+                         std::uint32_t slice_count,
+                         std::uint32_t batch_size) {
+    const auto [effective_start, effective_count] =
+        bounded_slice(static_cast<std::uint32_t>(records.size()), slice_start,
+                      slice_count);
+    const auto expected =
+        expected_hits(records, query, effective_start, effective_count);
+    const auto result =
+        run_search(dut, query, 2, static_cast<std::uint32_t>(records.size()),
+                   slice_start, slice_count, batch_size);
+    const auto expected_active =
+        expected_active_cycles(effective_start, effective_count);
+    const bool passed =
+        result.error.empty() && result.actual == expected &&
+        result.hit_count == result.actual.size() &&
+        result.active_cycles == expected_active &&
+        result.total_cycles == result.active_cycles + 3 &&
+        result.batches_completed == 0;
+
+    std::cout << (passed ? "[PASS] " : "[FAIL] ")
+              << "lanes=" << kLaneCount << " mode=C boundary="
+              << case_name << " records=" << effective_count
+              << " hits=" << result.hit_count
+              << " active_cycles=" << result.active_cycles;
+    if (!passed) {
+        std::cout << " error="
+                  << (result.error.empty() ? "result/counter mismatch"
+                                           : result.error);
+        std::cout << '\n';
+        report_difference(expected, result.actual);
+    } else {
+        std::cout << '\n';
+    }
+    return passed;
+}
+
 int run(int argc, char** argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
@@ -389,19 +448,19 @@ int run(int argc, char** argv) {
     const auto queries = phase1::load_queries_jsonl(options.queries_path);
 
     std::unordered_set<std::string> ids;
-    std::vector<StoredRecord> stored;
+    std::vector<phase1::Record> stored;
     stored.reserve(records.size());
     for (std::size_t i = 0; i < records.size(); ++i) {
         if (!ids.insert(records[i].record_id).second) {
             throw std::runtime_error("duplicate record_id: " +
                                      records[i].record_id);
         }
-        stored.push_back({records[i]});
+        stored.push_back(records[i]);
     }
     std::stable_sort(stored.begin(), stored.end(),
-                     [](const StoredRecord& left, const StoredRecord& right) {
-                         return left.record.category_id <
-                                right.record.category_id;
+                     [](const phase1::Record& left,
+                        const phase1::Record& right) {
+                         return left.category_id < right.category_id;
                      });
 
     VerilatedContext context;
@@ -415,7 +474,7 @@ int run(int argc, char** argv) {
     dut.rst_n = 1;
 
     for (std::size_t i = 0; i < stored.size(); ++i) {
-        const auto packed = phase1::pack_record(stored[i].record);
+        const auto packed = phase1::pack_record(stored[i]);
         pack_wide(packed.data(), packed.size(), dut.load_data);
         dut.load_index = static_cast<std::uint32_t>(i);
         dut.load_en = 1;
@@ -430,6 +489,14 @@ int run(int argc, char** argv) {
     for (const auto& mode : modes) {
         passed = run_mode_suite(dut, stored, queries, mode.first, mode.second,
                                 options.batch_size) &&
+                 passed;
+    }
+    for (const auto& test_case :
+         phase1::make_approach_c_boundary_cases(stored)) {
+        passed = run_approach_c_case(
+                     dut, stored, test_case.query, test_case.name.c_str(),
+                     test_case.slice_start, test_case.slice_count,
+                     options.batch_size) &&
                  passed;
     }
     dut.final();

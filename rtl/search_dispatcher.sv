@@ -34,8 +34,17 @@ module search_dispatcher #(
 
     always_comb begin
         if (search_mode == 2'b10) begin
-            requested_start = category_slice_start;
-            requested_count = category_slice_count;
+            if (category_slice_start >= active_record_count) begin
+                requested_start = active_record_count;
+                requested_count = '0;
+            end else begin
+                requested_start = category_slice_start;
+                requested_count =
+                    (category_slice_count >
+                     active_record_count - category_slice_start)
+                        ? active_record_count - category_slice_start
+                        : category_slice_count;
+            end
         end else begin
             requested_start = '0;
             requested_count = active_record_count;
@@ -43,8 +52,12 @@ module search_dispatcher #(
 
         start_offset = requested_start % LANE_COUNT;
         slot_count = {1'b0, start_offset} + {1'b0, requested_count};
-        group_count =
-            (slot_count + LANE_COUNT_EXT - 1'b1) / LANE_COUNT_EXT;
+        if (requested_count == 0) begin
+            group_count = '0;
+        end else begin
+            group_count =
+                (slot_count + LANE_COUNT_EXT - 1'b1) / LANE_COUNT_EXT;
+        end
         normalized_batch_size =
             (batch_size < LANE_COUNT) ? LANE_COUNT : batch_size;
     end

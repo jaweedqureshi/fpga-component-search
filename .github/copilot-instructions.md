@@ -40,8 +40,11 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   chunked scan, and `10` for category slice. Approach B advances through the
   full active range in `batch_size` chunks without inserted gaps and reports
   completed chunk count. Approach C receives category-slice start/count from
-  the caller; the caller must load records sorted by category and provide
-  correct contiguous bounds. The multi-lane testbench builds those bounds.
+  the caller; it clamps those bounds to the active record range and treats
+  empty slices as zero scan groups. The caller must load records sorted by
+  category and provide correct contiguous bounds. The multi-lane testbench
+  builds those bounds and covers empty, single-record, oversized, and
+  category-disabled fallback slices.
 - Multi-lane hit indices are packed in lane order and checked against the
   golden model. `total_cycles` includes scan startup/drain reporting,
   `active_cycles` counts issue cycles, and `hit_count` is per search.
@@ -76,6 +79,7 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   mismatch checks, and `[FOUND]`/`[NOT FOUND]` query reporting.
 - `sim/tb_multi_lane.cpp`: 8/16-lane Verilator runs across A/B/C, including
   lane-valid alignment, complete hit-index sets, counters, and throughput.
+- `sim/multi_lane_boundary_tests.*`: directed Approach C boundary test cases.
 - `sim/record_types.hpp`: shared record and query data types.
 - `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
   IEEE-754 float64 bit conversion.
@@ -132,6 +136,9 @@ configure Approach B (default 256). Doubling lanes approximately halves sweep
 cycles while doubling comparators and 512-bit bank read ports; shared query
 controls also have higher fanout. These are simulation results, not synthesis
 timing.
+
+Run strict RTL lint with `make lint`; this uses `verilator --lint-only -Wall`
+on the single-lane top and the 8- and 16-lane multi-lane top configurations.
 
 Use `docker compose down` to remove this project's containers/network while
 retaining its named build-cache volume. `docker compose down -v` also removes

@@ -57,6 +57,15 @@ docker compose run --rm sim
 **Expected result:** Incremental compilation completes and the testbench
 passes with exit status `0`.
 
+Run strict RTL lint on both comparator and multi-lane tops (including 8- and
+16-lane elaborations):
+
+```sh
+docker compose run --rm sim make lint
+```
+
+This uses `verilator --lint-only -Wall` without global warning suppressions.
+
 Run the medium-scale synthetic benchmarks on demand:
 
 ```sh
@@ -103,14 +112,17 @@ two-stage comparator. Hit indices are returned as per-lane packed indices.
 `active_cycles` counts scan issue cycles; `total_cycles` includes the pipeline
 drain and completion-report tail; `hit_count` and `batches_completed` reset
 for each search. The 8-lane and 16-lane builds verify each lane's `out_valid`
-alignment every cycle and compare complete hit-index sets.
+alignment every cycle and compare complete hit-index sets. Approach C clamps
+requested bounds to `active_record_count`, treats an empty range as zero scan
+groups, and the testbench checks empty, single-record, oversized, and
+category-disabled fallback slices back-to-back.
 
 Latest multi-lane verification passed with zero hit-set mismatches:
 
 | Records | Lanes | Approach A/B cycles (active) | Approach C cycles (active) |
 | ---: | ---: | ---: | ---: |
-| 29 | 8 | 252 (144) | 213 (105) |
-| 29 | 16 | 180 (72) | 167 (59) |
+| 29 | 8 | 252 (144) | 212 (104) |
+| 29 | 16 | 180 (72) | 166 (58) |
 | 10,000 | 8 | 45,108 (45,000) | 29,386 (29,278) |
 | 10,000 | 16 | 22,608 (22,500) | 14,752 (14,644) |
 | 50,000 | 8 | 225,108 (225,000) | 146,452 (146,344) |
@@ -161,9 +173,10 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   `sim/golden_model.*` for reference matching, `sim/verification_report.*` for
   hit-index diagnostics and benchmark summaries, `sim/tb_phase1.cpp` for the
   single-lane scoreboard, and `sim/tb_multi_lane.cpp` for multi-lane,
-  per-mode hit-set and lane-valid verification. `--scale-gen count` uses the
-  selected records CSV (the default component corpus) as deterministic
-  synthetic templates.
+  per-mode hit-set and lane-valid verification. Directed Approach C boundary
+  cases are defined in `sim/multi_lane_boundary_tests.*`.
+  `--scale-gen count` uses the selected records CSV (the default component
+  corpus) as deterministic synthetic templates.
 
 ## Phase 2 comparison behavior and implementation notes
 
