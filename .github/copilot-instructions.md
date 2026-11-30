@@ -6,6 +6,8 @@ Maintain a cycle-accurate SystemVerilog comparator for 64-byte electronic
 component records, simulated with Verilator and checked against a C++ golden
 model. Keep the workflow isolated in Docker Compose so it can be used on
 macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
+The optional HTTP demo is a localhost-only interface to the existing C++
+multi-lane/DMA simulator; it does not change RTL behavior.
 
 ## Architecture and behavior
 
@@ -89,6 +91,12 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   contract, including FIFO and empty-slice rules.
 - `sim/host_dma_sim.*` and `sim/tb_dma_dispatch.cpp`: ping-pong DMA staging,
   host dispatch, and 8-/16-lane hit-set and cycle verification.
+- `sim/demo_dataset.*`: CSV/JSON or deterministic record loading and the
+  category-to-contiguous-slice index for Approach C.
+- `sim/query_api_server.cpp` and `sim/query_api_worker.cpp`: local HTTP query
+  translation and lane-specific Verilator workers with golden-model checks.
+- `scripts/demo_api_smoke.py`: HTTP load, automatic mode selection, hit-set,
+  and clean-shutdown smoke test.
 - `sim/record_types.hpp`: shared record and query data types.
 - `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
   IEEE-754 float64 bit conversion.
@@ -107,9 +115,9 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
   nlohmann JSON header dependency.
 - `Dockerfile.yosys`: separate Ubuntu 24.04 Yosys image for generic synthesis
   statistics; it does not change the simulation image.
-- `docker-compose.yml`: isolated project network and persistent named build
-  cache, plus isolated simulation and synthesis services; no ports or backing
-  services.
+- `docker-compose.yml`: isolated simulation and synthesis services, plus a
+  separate demo API service with a project-scoped network and loopback-only
+  `127.0.0.1:8080` publication. Normal simulation runs publish no host ports.
 - `.env.example`: Compose project-name setting. Keep `.env` local and ignored.
 - `README.md`: setup, test, and cleanup instructions for developers.
 
@@ -134,6 +142,12 @@ both multi-lane baseline configurations, and the 8-/16-lane simulated DMA
 suite. `make test-dma-sim` runs only the host-DMA harness. Use
 `make test-dma-sim DMA_ARGS="--scale-gen 10000 --dma-latency 8"` to configure
 the DMA exercise; `--batch-size` and `--hit-fifo-capacity` are also available.
+`make test-demo-api` runs the local HTTP smoke test. From the host,
+`make run-demo-api` runs the optional API container in the foreground on
+`http://127.0.0.1:8080`; stop it with Ctrl-C. It automatically chooses C for
+indexed categories, otherwise B when the selected batch is smaller than the
+dataset, and A for a dataset fitting in one batch. The API does not accept a
+caller-selected approach. Its CSV/JSON load paths are restricted to `data/`.
 `make build` builds the single-lane testbench; `make build-multi8` and
 `make build-multi16` build the multi-lane variants. `make clean` removes
 `build/obj_dir`. Rebuild the image with `--build` whenever Dockerfile or
@@ -195,6 +209,11 @@ configuration uploaded 196 descriptors with 49,752 transfer/load overlap
 cycles. Per-query DMA simulation at 8 lanes reported 266,322 wall cycles for
 A/B and 181,416 for C; at 16 lanes it reported 142,073 for A/B and 99,625 for
 C, with zero mismatches.
+The HTTP smoke test passed CSV and JSON dataset load and deterministic
+generation, category and unscoped searches on both lane counts,
+unknown-category fallback, golden-model parity, and clean server shutdown.
+The API uses a loopback-only published port and leaves the normal
+simulation/test commands unpublished.
 Strict `make lint` passed for the comparator and 8-/16-lane multi-lane
 configurations with zero warnings. The isolated Yosys 0.33 container parsed
 the RTL and reported one `$mem_v2` per lane in the generic flow. An iCE40

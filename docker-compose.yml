@@ -14,6 +14,21 @@ services:
       - project
     init: true
 
+  demo-api:
+    build:
+      context: .
+      target: test
+    working_dir: /workspace
+    command: ["make", "run-demo-api-local"]
+    volumes:
+      - .:/workspace
+      - verilator_build:/workspace/build/obj_dir
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - demo_api
+    init: true
+
   synth:
     build:
       context: .
@@ -33,3 +48,5 @@ networks:
   project:
     driver: bridge
     internal: true
+  demo_api:
+    driver: bridge

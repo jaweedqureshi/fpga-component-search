@@ -65,6 +65,7 @@ struct DmaCompletion {
     std::string error;
     std::vector<HitIndexEntry> hits;
     std::uint32_t batches_completed = 0;
+    std::uint64_t active_cycles = 0;
     std::uint64_t compute_cycles = 0;
     std::uint64_t dma_transfer_cycles = 0;
     std::uint64_t dma_stall_cycles = 0;
@@ -85,6 +86,11 @@ struct DmaLoadMetrics {
     std::uint64_t stall_cycles = 0;
     std::uint64_t overlap_cycles = 0;
     std::uint64_t wall_cycles = 0;
+};
+
+struct DmaSearchResult {
+    DmaCompletion completion;
+    DmaLoadMetrics record_load;
 };
 
 struct ModeMetrics {

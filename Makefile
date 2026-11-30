@@ -23,12 +23,26 @@ DMA_HEADERS := sim/host_dma_sim.hpp sim/dma_contract.h sim/record_types.hpp \
 DMA8_TARGET := build/obj_dir/dma8/Vmulti_lane_engine
 DMA16_TARGET := build/obj_dir/dma16/Vmulti_lane_engine
 DMA_ARGS ?=
+DEMO_SERVER_TARGET := build/obj_dir/demo_api_server
+DEMO8_TARGET := build/obj_dir/demo8/Vmulti_lane_engine
+DEMO16_TARGET := build/obj_dir/demo16/Vmulti_lane_engine
+DEMO_SERVER_SOURCES := sim/query_api_server.cpp sim/demo_dataset.cpp \
+	sim/data_loader.cpp sim/record_codec.cpp
+DEMO_SERVER_HEADERS := sim/demo_dataset.h sim/record_types.hpp \
+	sim/data_loader.hpp sim/record_codec.hpp sim/dma_contract.h
+DEMO_WORKER_SOURCES := sim/query_api_worker.cpp sim/host_dma_sim.cpp \
+	sim/record_codec.cpp sim/data_loader.cpp sim/golden_model.cpp
+DEMO_WORKER_HEADERS := sim/host_dma_sim.hpp sim/dma_contract.h \
+	sim/record_types.hpp sim/record_codec.hpp sim/data_loader.hpp \
+	sim/golden_model.hpp
+CXX ?= c++
 
 .PHONY: all build build-multi8 build-multi16 build-dma8 build-dma16 lint \
 	synth-check synth-ice40-check yosys-stat yosys-tech \
 	test test-single test-multi8 \
 	test-multi16 test-multi test-dma-sim test-scale test-scale-10k test-scale-100k \
-	test-multi-scale test-multi-10k test-multi-50k clean
+	test-multi-scale test-multi-10k test-multi-50k build-demo-api \
+	run-demo-api run-demo-api-local test-demo-api clean
 
 all: test
 
@@ -129,6 +143,49 @@ $(DMA16_TARGET): $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
 test-dma-sim: $(DMA8_TARGET) $(DMA16_TARGET)
 	./$(DMA8_TARGET) $(DMA_ARGS)
 	./$(DMA16_TARGET) $(DMA_ARGS)
+
+$(DEMO_SERVER_TARGET): $(DEMO_SERVER_SOURCES) $(DEMO_SERVER_HEADERS)
+	mkdir -p build/obj_dir
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic \
+		$(abspath $(DEMO_SERVER_SOURCES)) -o $(DEMO_SERVER_TARGET)
+
+$(DEMO8_TARGET): $(MULTI_RTL) $(DEMO_WORKER_SOURCES) $(DEMO_WORKER_HEADERS)
+	mkdir -p build/obj_dir/demo8
+	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
+		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=8" \
+		--Mdir build/obj_dir/demo8 --top-module multi_lane_engine \
+		-GNUM_LANES=8 -GMEM_DEPTH=50000 \
+		$(abspath $(MULTI_RTL) $(DEMO_WORKER_SOURCES))
+
+$(DEMO16_TARGET): $(MULTI_RTL) $(DEMO_WORKER_SOURCES) $(DEMO_WORKER_HEADERS)
+	mkdir -p build/obj_dir/demo16
+	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
+		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=16" \
+		--Mdir build/obj_dir/demo16 --top-module multi_lane_engine \
+		-GNUM_LANES=16 -GMEM_DEPTH=50000 \
+		$(abspath $(MULTI_RTL) $(DEMO_WORKER_SOURCES))
+
+build-demo-api: $(DEMO_SERVER_TARGET) $(DEMO8_TARGET) $(DEMO16_TARGET)
+
+run-demo-api:
+	docker compose run --rm --service-ports demo-api make run-demo-api-local
+
+run-demo-api-local: build-demo-api
+	./$(DEMO_SERVER_TARGET) --port 8080 \
+		--worker8 $(abspath $(DEMO8_TARGET)) \
+		--worker16 $(abspath $(DEMO16_TARGET))
+
+test-demo-api: build-demo-api
+	@set -eu; \
+	./$(DEMO_SERVER_TARGET) --port 18080 \
+		--worker8 $(abspath $(DEMO8_TARGET)) \
+		--worker16 $(abspath $(DEMO16_TARGET)) & \
+	server_pid=$$!; \
+	trap 'kill -TERM "$$server_pid" 2>/dev/null || true; wait "$$server_pid" 2>/dev/null || true' EXIT INT TERM; \
+	python3 scripts/demo_api_smoke.py http://127.0.0.1:18080; \
+	kill -TERM "$$server_pid"; \
+	wait "$$server_pid"; \
+	trap - EXIT INT TERM
 
 test: test-single test-multi test-dma-sim
 

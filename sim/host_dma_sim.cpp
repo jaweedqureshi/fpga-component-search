@@ -455,6 +455,7 @@ DmaCompletion HostDmaSimulator::execute_query(
     }
 
     completion.compute_cycles = search_cycles + 1;
+    completion.active_cycles = dut_.active_cycles;
     const auto reported_compute_cycles =
         static_cast<std::uint64_t>(dut_.total_cycles) + 1;
     if (reported_compute_cycles != completion.compute_cycles && error.empty()) {
@@ -534,6 +535,44 @@ DmaCompletion HostDmaSimulator::execute_query(
         completion.status = CompletionStatus::HitSetMismatch;
     }
     return completion;
+}
+
+DmaSearchResult HostDmaSimulator::search(
+    const std::vector<phase1::Record>& records,
+    const QueryParameters& parameters) {
+    if (records.empty() || records.size() > kEngineMemoryDepth) {
+        throw std::invalid_argument(
+            "DMA simulator requires 1 to 50000 records");
+    }
+    if (parameters.batch_size == 0 ||
+        parameters.batch_size > kEngineMemoryDepth) {
+        throw std::invalid_argument(
+            "search batch_size must be between 1 and 50000");
+    }
+
+    std::vector<std::uint32_t> order(records.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+                     [&records](std::uint32_t left, std::uint32_t right) {
+                         return records[left].category_id <
+                                records[right].category_id;
+                     });
+
+    std::vector<StoredRecord> stored_records;
+    stored_records.reserve(records.size());
+    for (std::size_t local = 0; local < order.size(); ++local) {
+        const auto global = order[local];
+        stored_records.push_back(
+            {records[global], global,
+             static_cast<std::uint32_t>(local / config_.batch_size),
+             phase1::pack_record(records[global])});
+    }
+
+    DmaSearchResult result;
+    result.record_load = load_records(stored_records);
+    result.completion =
+        execute_query(parameters, stored_records, records);
+    return result;
 }
 
 SuiteMetrics HostDmaSimulator::run(

@@ -16,8 +16,9 @@ environment.
   cp .env.example .env
   ```
 
-There are no app ports or backing services. Compose scopes its network and
-named build-cache volume to this project.
+There are no backing services. The optional, isolated `demo-api` service
+publishes only `127.0.0.1:8080`; normal simulation runs do not publish host
+ports. Compose scopes its networks and named build-cache volume to this project.
 
 ## Step 2: Build and run the simulation
 
@@ -114,6 +115,69 @@ The 50,000-record upload used 196 descriptors at batch size 256. It reported
 stall cycles, and 49,752 transfer/load overlap cycles (51,816 upload wall
 cycles). At 10,000 records, both lane counts also passed with zero mismatches;
 the upload used 40 descriptors and reported 9,752 overlap cycles.
+
+## Local HTTP demo API
+
+Start the lightweight local service from the repository root:
+
+```sh
+make run-demo-api
+```
+
+It builds the API server and the 8-/16-lane Verilated workers in a separate
+`demo-api` container and publishes the API only on `127.0.0.1:8080`. It runs
+in the foreground; press Ctrl-C to stop it cleanly. The ordinary
+`docker compose run --rm sim` test path does not publish the port.
+
+Load a CSV catalog (dataset files must be inside `data/`) and check health:
+
+```sh
+curl -s http://127.0.0.1:8080/health
+curl -s -X POST http://127.0.0.1:8080/v1/load \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"csv","path":"data/records_components.csv"}'
+```
+
+JSON catalogs are arrays of record objects (or `{"records":[...]}`), with
+`record_id`, ASCII `mpn`, hexadecimal or integer `sku`, `category_id`,
+`supplier_id`, `flags_hex`, and either a three-element `params` array or
+`param0`/`param1`/`param2` fields. Parameters may be JSON numbers or exact
+`bits:<16-hex-digits>` strings. Deterministic generated catalogs use the same
+seed CSV:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/v1/load \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"generate","count":1000,"seed_path":"data/records_components.csv"}'
+```
+
+Searches do not accept a manual approach. A known `category_id` selects C from
+the category `[start,end)` index; unknown categories are exactly filtered by
+the fallback sweep and return no false hits. Otherwise `batch_size` smaller
+than the catalog selects B, and a catalog fitting in one batch selects A.
+`lanes` is optional and accepts 8 or 16. `min_price`/`max_price` are inclusive
+FP64 bounds on `param0`; `mpn` defaults to an ASCII prefix match (or provide
+an explicit 112-bit `mpn_mask`), and `flags_value`/`flags_mask` accept hex
+values. For example:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"category_id":1001,"min_price":1.0,"max_price":2.0,"lanes":8}'
+curl -s -X POST http://127.0.0.1:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{"min_price":1.0,"max_price":2.0,"batch_size":8,"lanes":16}'
+```
+
+Search responses include matching indices and record fields, the selected
+approach and reason, `golden_model_match`, mismatch count, and compute/DMA
+cycle telemetry. Each request is checked against the C++ golden model before
+results are returned. Run the end-to-end load, category-search, sweep-search,
+unknown-category, generated-catalog, and clean-shutdown smoke test with:
+
+```sh
+docker compose run --rm sim make test-demo-api
+```
 
 Run strict RTL lint on both comparator and multi-lane tops (including 8- and
 16-lane elaborations):
