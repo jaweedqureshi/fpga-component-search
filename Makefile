@@ -18,7 +18,8 @@ MULTI8_TARGET := build/obj_dir/multi8/Vmulti_lane_engine
 MULTI16_TARGET := build/obj_dir/multi16/Vmulti_lane_engine
 
 .PHONY: all build build-multi8 build-multi16 lint \
-	synth-check yosys-stat test test-single test-multi8 \
+	synth-check synth-ice40-check yosys-stat yosys-tech \
+	test test-single test-multi8 \
 	test-multi16 test-multi test-scale test-scale-10k test-scale-100k \
 	test-multi-scale test-multi-10k test-multi-50k clean
 
@@ -83,6 +84,12 @@ synth-check:
 
 yosys-stat:
 	docker compose run --build --rm synth
+
+synth-ice40-check:
+	YOSYS="$(YOSYS)" sh scripts/yosys_ice40_check.sh
+
+yosys-tech:
+	docker compose run --build --rm synth make synth-ice40-check YOSYS=yosys
 
 test-multi8: build-multi8
 	./$(MULTI8_TARGET)

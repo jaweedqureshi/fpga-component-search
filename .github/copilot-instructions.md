@@ -148,9 +148,10 @@ timing.
 Run strict RTL lint with `make lint`; this uses `verilator --lint-only -Wall`
 on the single-lane top and the 8- and 16-lane multi-lane top configurations.
 Run `make yosys-stat` or `docker compose run --build --rm synth` for generic
-Yosys statistics. `make synth-check` runs the report where Yosys is available
-or prints exact host commands when it is not. Generic statistics do not
-replace target-device BRAM/URAM mapping, utilization, or timing analysis.
+Yosys statistics. `make yosys-tech` runs the Yosys 0.33 iCE40 mapping for
+8/16 lanes at 50,000 records. `make synth-check` runs the generic report where
+Yosys is available or prints exact host commands when it is not. The iCE40
+mapping is an architecture comparison, not a device-fit or timing report.
 
 Use `docker compose down` to remove this project's containers/network while
 retaining its named build-cache volume. `docker compose down -v` also removes
@@ -180,11 +181,17 @@ The data-driven simulation was verified with
 1,081 clock cycles with zero RTL/golden-model mismatches.
 Strict `make lint` passed for the comparator and 8-/16-lane multi-lane
 configurations with zero warnings. The isolated Yosys 0.33 container parsed
-the RTL and reported one `$mem_v2` per lane. No target-specific primitive
-mapping or timing result is available.
+the RTL and reported one `$mem_v2` per lane in the generic flow. An iCE40
+architecture mapping is also available, but no specific device fit or timing
+result is available.
 The generic hierarchy reports 1,358 cells for 8 lanes and 2,622 for 16 lanes.
 Yosys 0.33 needs deferred `read_verilog` plus `chparam` before `hierarchy`;
 the direct `hierarchy -chparam` sequence asserts in that packaged version.
+The `synth_ice40` report at 50,000 records maps to 6,656 `SB_RAM40_4K` blocks
+for either lane count; LUT4 counts are 48,259 (8 lanes) and 96,980 (16 lanes).
+This exceeds a single iCE40 device's BRAM capacity. Non-fatal warnings cover
+lane-local arrays lowered to registers and an ABC combinational-network note;
+the synthesis check reports no structural problems.
 Single-lane scale verification passed at 10,000 records / 360,037 cycles and
 100,000 records / 3,600,037 cycles. Multi-lane hit-set verification passed at
 10,000 and 50,000 records for 8 and 16 lanes across A/B/C. At 50,000 records,

@@ -234,11 +234,10 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   the combinational match path. These buses and comparisons may affect area
   and clock frequency; Verilator cycle counts and Yosys generic cell
   statistics do not establish timing closure.
-- `make yosys-stat` invokes the isolated Yosys service. It uses Ubuntu 24.04's
-  Yosys 0.33 package. A direct invocation is
-  `docker compose run --build --rm synth`; no FPGA part is selected, so the
-  reports show generic `$mem_v2` inference and cell counts, not mapped
-  primitives or timing.
+- `make yosys-stat` invokes the isolated Yosys service and preserves the
+  generic `$mem_v2` reports. `make yosys-tech` runs Yosys 0.33's `synth_ice40`
+  mapping at 50,000 records for 8 and 16 lanes. This estimates iCE40-family
+  primitives; it does not select a device or establish fit or timing.
 
 Latest Yosys 0.33 `stat` results after `memory_dff; memory_collect`:
 
@@ -253,6 +252,40 @@ unpacked lane-index/address/data arrays being lowered to registers; the record
 storage itself remains `$mem_v2`. Generic `stat` reports zero mapped memory
 bits at this stage because the memories remain abstract cells. The reported
 cell totals are not FPGA primitive counts.
+
+The generic 50,000-record hierarchy reports also show 294 `$mux` cells at
+8 lanes and 558 at 16 lanes; memories are still abstract `$mem_v2` cells at
+that stage. Per-module generic counts are 10 cells per `record_bank` (including
+one `$mem_v2`), 63 for `search_dispatcher`, and 132 per `record_comparator`.
+The comparator count doubles from 8 to 16 instances (1,056 to 2,112 cells).
+The `multi_lane_engine` module reports 176 and 320 cells respectively,
+including its submodule instances.
+
+Run the mapped report with:
+
+```sh
+make yosys-tech
+# Or, inside the already-built synth service:
+docker compose run --rm synth make synth-ice40-check
+```
+
+Yosys maps the 512-bit banks to `SB_RAM40_4K` blocks and maps surrounding logic
+to iCE40 LUTs, carry cells, and flip-flops. Latest `synth_ice40` results:
+
+| Lanes | Total cells | Wire bits | `SB_RAM40_4K` | `SB_LUT4` | `SB_CARRY` | `SB_DFF*` family |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 64,951 | 333,049 | 6,656 | 48,259 | 4,189 | 5,847 |
+| 16 | 122,199 | 451,991 | 6,656 | 96,980 | 7,862 | 10,701 |
+
+The RAM-block count remains constant because total storage stays at 50,000
+records; doubling lanes increases comparator and control logic. The 6,656
+blocks greatly exceed a single iCE40 device's BRAM capacity, so this is an
+architecture-mapping comparison, not a feasible device fit. The final mapped
+netlist absorbs multiplexing into RAM and LUT cells, so it has no separate
+`$mux` count. Six 64-bit ordering comparisons per comparator lane and the
+wide shared query/control buses are major logic and fanout considerations.
+Yosys reports 7 unique, non-fatal lane-array lowering warnings (19 occurrences)
+plus an ABC combinational-network warning; it reports zero structural problems.
 
 ## Step 4: Clean up the project network
 
