@@ -16,11 +16,18 @@ MULTI_HEADERS := sim/record_types.hpp sim/record_codec.hpp \
 	sim/multi_lane_boundary_tests.hpp
 MULTI8_TARGET := build/obj_dir/multi8/Vmulti_lane_engine
 MULTI16_TARGET := build/obj_dir/multi16/Vmulti_lane_engine
+DMA_SOURCES := sim/tb_dma_dispatch.cpp sim/host_dma_sim.cpp \
+	sim/record_codec.cpp sim/data_loader.cpp sim/golden_model.cpp
+DMA_HEADERS := sim/host_dma_sim.hpp sim/dma_contract.h sim/record_types.hpp \
+	sim/record_codec.hpp sim/data_loader.hpp sim/golden_model.hpp
+DMA8_TARGET := build/obj_dir/dma8/Vmulti_lane_engine
+DMA16_TARGET := build/obj_dir/dma16/Vmulti_lane_engine
+DMA_ARGS ?=
 
-.PHONY: all build build-multi8 build-multi16 lint \
+.PHONY: all build build-multi8 build-multi16 build-dma8 build-dma16 lint \
 	synth-check synth-ice40-check yosys-stat yosys-tech \
 	test test-single test-multi8 \
-	test-multi16 test-multi test-scale test-scale-10k test-scale-100k \
+	test-multi16 test-multi test-dma-sim test-scale test-scale-10k test-scale-100k \
 	test-multi-scale test-multi-10k test-multi-50k clean
 
 all: test
@@ -99,7 +106,31 @@ test-multi16: build-multi16
 
 test-multi: test-multi8 test-multi16
 
-test: test-single test-multi
+build-dma8: $(DMA8_TARGET)
+
+$(DMA8_TARGET): $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
+	mkdir -p build/obj_dir/dma8
+	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
+		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=8" \
+		--Mdir build/obj_dir/dma8 --top-module multi_lane_engine \
+		-GNUM_LANES=8 -GMEM_DEPTH=50000 \
+		$(abspath $(MULTI_RTL) $(DMA_SOURCES))
+
+build-dma16: $(DMA16_TARGET)
+
+$(DMA16_TARGET): $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
+	mkdir -p build/obj_dir/dma16
+	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
+		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=16" \
+		--Mdir build/obj_dir/dma16 --top-module multi_lane_engine \
+		-GNUM_LANES=16 -GMEM_DEPTH=50000 \
+		$(abspath $(MULTI_RTL) $(DMA_SOURCES))
+
+test-dma-sim: $(DMA8_TARGET) $(DMA16_TARGET)
+	./$(DMA8_TARGET) $(DMA_ARGS)
+	./$(DMA16_TARGET) $(DMA_ARGS)
+
+test: test-single test-multi test-dma-sim
 
 test-scale: test-scale-10k test-scale-100k
 

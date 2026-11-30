@@ -39,7 +39,7 @@ testbench, runs the simulation, and exits with status `0` with zero
 mismatches against the golden model. The current sample corpus reports
 `[FOUND]` and `[NOT FOUND]` query results and passes 29 records across 36
 queries (1,081 clock cycles), followed by successful 8-lane and 16-lane
-multi-mode regressions.
+multi-mode regressions and host-DMA A/B/C checks.
 
 ## Step 3: Run incremental tests without rebuilding the image
 
@@ -54,8 +54,66 @@ docker compose run --rm sim
 - It runs the test target from the Makefile inside the isolated project
   network.
 
-**Expected result:** Incremental compilation completes and the testbench
-passes with exit status `0`.
+**Expected result:** Incremental compilation completes and the single-lane,
+multi-lane, and host-DMA testbenches pass with exit status `0`.
+
+## Host dispatcher and simulated DMA
+
+The Phase 3 host-DMA harness runs the engine at both 8 and 16 lanes as part of
+`make test` (and therefore the default `docker compose run --rm sim`). Run it
+alone with:
+
+```sh
+docker compose run --rm sim make test-dma-sim
+```
+
+The host dispatcher uploads records in configurable, 64-byte-aligned DMA
+descriptors. Two staging slots model ping-pong buffering: transfer of the next
+descriptor overlaps the current descriptor's synchronous bank loads. Search
+modes A/B/C are each exercised; the harness checks lane-valid alignment,
+engine counters, descriptor bounds, empty category slices, and complete
+global hit-index sets against the C++ golden model for sequential queries.
+
+The RTL has no hit-output ready/backpressure port. The receiver therefore
+drains every lane's hit result each cycle, and `hit_fifo_capacity` must be at
+least the lane count; dispatch is paused between queries while completion
+entries are transferred. Empty DMA slices must use `DmaEmptySlice`; unaligned,
+out-of-buffer, and incorrectly marked descriptors fail explicitly. The harness
+models configurable transfer latency and hit-FIFO capacity, and reports
+compute, DMA transfer, stall, and wall cycles separately. To exercise
+multi-descriptor uploads and override simulator settings:
+
+```sh
+docker compose run --rm sim make test-dma-sim \
+  DMA_ARGS="--scale-gen 10000 --batch-size 256 --dma-latency 8 --hit-fifo-capacity 64"
+```
+
+`--scale-gen` accepts 1 through 50,000 records. The record upload reports
+descriptor count, memory-load cycles, transfer/stall cycles, and overlap
+cycles; each mode reports compute and completion-DMA metrics for both lane
+counts. These are deterministic simulator-cycle estimates, not PCIe bandwidth
+or hardware backpressure measurements.
+
+Latest DMA verification passed with zero hit-set mismatches. All counts below
+include 37 queries (36 corpus queries plus a directed empty-category query);
+Approaches A and B have the same scan work:
+
+| Records | Lanes | Mode | Hits | Compute cycles | DMA transfer cycles | DMA stall cycles | Wall cycles |
+| ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| 29 | 8 | A/B | 80 | 296 | 621 | 621 | 917 |
+| 29 | 8 | C | 80 | 252 | 621 | 621 | 873 |
+| 29 | 16 | A/B | 80 | 222 | 617 | 617 | 839 |
+| 29 | 16 | C | 80 | 206 | 617 | 617 | 823 |
+| 50,000 | 8 | A/B | 137,939 | 231,398 | 34,924 | 34,924 | 266,322 |
+| 50,000 | 8 | C | 137,939 | 146,492 | 34,924 | 34,924 | 181,416 |
+| 50,000 | 16 | A/B | 137,939 | 115,773 | 26,300 | 26,300 | 142,073 |
+| 50,000 | 16 | C | 137,939 | 73,325 | 26,300 | 26,300 | 99,625 |
+
+The 50,000-record upload used 196 descriptors at batch size 256. It reported
+51,568 transfer cycles, 50,000 synchronous bank-load cycles, 1,552 waiting
+stall cycles, and 49,752 transfer/load overlap cycles (51,816 upload wall
+cycles). At 10,000 records, both lane counts also passed with zero mismatches;
+the upload used 40 descriptors and reported 9,752 overlap cycles.
 
 Run strict RTL lint on both comparator and multi-lane tops (including 8- and
 16-lane elaborations):

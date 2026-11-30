@@ -85,6 +85,10 @@ macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
 - `sim/tb_multi_lane.cpp`: 8/16-lane Verilator runs across A/B/C, including
   lane-valid alignment, complete hit-index sets, counters, and throughput.
 - `sim/multi_lane_boundary_tests.*`: directed Approach C boundary test cases.
+- `sim/dma_contract.h`: host/engine descriptor, query, completion, and hit
+  contract, including FIFO and empty-slice rules.
+- `sim/host_dma_sim.*` and `sim/tb_dma_dispatch.cpp`: ping-pong DMA staging,
+  host dispatch, and 8-/16-lane hit-set and cycle verification.
 - `sim/record_types.hpp`: shared record and query data types.
 - `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
   IEEE-754 float64 bit conversion.
@@ -125,11 +129,15 @@ run after source-only changes:
 docker compose run --rm sim
 ```
 
-Inside the container, `make test` builds/runs the single-lane regression and
-both multi-lane baseline configurations. `make build` builds the single-lane
-testbench; `make build-multi8` and `make build-multi16` build the multi-lane
-variants. `make clean` removes `build/obj_dir`. Rebuild the image with `--build`
-whenever Dockerfile or toolchain requirements change.
+Inside the container, `make test` builds/runs the single-lane regression,
+both multi-lane baseline configurations, and the 8-/16-lane simulated DMA
+suite. `make test-dma-sim` runs only the host-DMA harness. Use
+`make test-dma-sim DMA_ARGS="--scale-gen 10000 --dma-latency 8"` to configure
+the DMA exercise; `--batch-size` and `--hit-fifo-capacity` are also available.
+`make build` builds the single-lane testbench; `make build-multi8` and
+`make build-multi16` build the multi-lane variants. `make clean` removes
+`build/obj_dir`. Rebuild the image with `--build` whenever Dockerfile or
+toolchain requirements change.
 
 Run medium-scale synthetic verification with `make test-scale-10k`,
 `make test-scale-100k`, or `make test-scale` inside the container.
@@ -179,6 +187,14 @@ volumes.
 The data-driven simulation was verified with
 `docker compose run --rm sim`: 29 records and 36 queries passed across
 1,081 clock cycles with zero RTL/golden-model mismatches.
+The default `make test` now also runs the host-DMA simulator at 8 and 16 lanes;
+both passed all three modes with zero hit-set mismatches, including its
+directed empty-slice and invalid-descriptor checks. `make test-dma-sim` passed
+with generated 10,000- and 50,000-record datasets. At 50,000 records, each
+configuration uploaded 196 descriptors with 49,752 transfer/load overlap
+cycles. Per-query DMA simulation at 8 lanes reported 266,322 wall cycles for
+A/B and 181,416 for C; at 16 lanes it reported 142,073 for A/B and 99,625 for
+C, with zero mismatches.
 Strict `make lint` passed for the comparator and 8-/16-lane multi-lane
 configurations with zero warnings. The isolated Yosys 0.33 container parsed
 the RTL and reported one `$mem_v2` per lane in the generic flow. An iCE40
