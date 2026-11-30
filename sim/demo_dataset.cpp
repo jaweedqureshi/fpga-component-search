@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cctype>
 #include <fstream>
 #include <limits>
 #include <set>
@@ -190,8 +189,29 @@ void DemoDataset::load_file(const std::string& path) {
     Json document;
     input >> document;
     const Json* rows = &document;
+    std::vector<std::uint16_t> declared_categories;
     if (document.is_object() && document.contains("records")) {
         rows = &document.at("records");
+        if (document.contains("categories")) {
+            const auto& categories = document.at("categories");
+            if (!categories.is_array()) {
+                throw std::runtime_error("categories must be an array");
+            }
+            std::set<std::uint16_t> unique_categories;
+            for (const auto& category : categories) {
+                const auto& id = category.is_object()
+                                     ? category.at("category_id")
+                                     : category;
+                const auto category_id = static_cast<std::uint16_t>(
+                    parse_unsigned(id, "category_id",
+                                   std::numeric_limits<std::uint16_t>::max()));
+                if (!unique_categories.insert(category_id).second) {
+                    throw std::runtime_error(
+                        "categories contains a duplicate category_id");
+                }
+                declared_categories.push_back(category_id);
+            }
+        }
     }
     if (!rows->is_array() || rows->empty() || rows->size() > kMaxRecords) {
         throw std::runtime_error(
@@ -203,7 +223,7 @@ void DemoDataset::load_file(const std::string& path) {
     for (const auto& row : *rows) {
         records.push_back(parse_record(row));
     }
-    set_records(std::move(records));
+    set_records(std::move(records), declared_categories);
 }
 
 void DemoDataset::generate(std::size_t count,
@@ -215,7 +235,9 @@ void DemoDataset::generate(std::size_t count,
     set_records(phase1::generate_synthetic_records(count, seeds));
 }
 
-void DemoDataset::set_records(std::vector<phase1::Record> records) {
+void DemoDataset::set_records(
+    std::vector<phase1::Record> records,
+    const std::vector<std::uint16_t>& declared_categories) {
     if (records.empty() || records.size() > kMaxRecords) {
         throw std::runtime_error("dataset must contain 1 to 50000 records");
     }
@@ -226,10 +248,11 @@ void DemoDataset::set_records(std::vector<phase1::Record> records) {
         }
     }
     records_ = std::move(records);
-    build_category_index();
+    build_category_index(declared_categories);
 }
 
-void DemoDataset::build_category_index() {
+void DemoDataset::build_category_index(
+    const std::vector<std::uint16_t>& declared_categories) {
     category_slices_.clear();
     std::vector<std::uint32_t> order(records_.size());
     for (std::size_t i = 0; i < order.size(); ++i) {
@@ -251,6 +274,19 @@ void DemoDataset::build_category_index() {
             category, CategorySlice{static_cast<std::uint32_t>(start),
                                     static_cast<std::uint32_t>(end)});
         start = end;
+    }
+    for (const auto category : declared_categories) {
+        if (category_slices_.find(category) != category_slices_.end()) {
+            continue;
+        }
+        const auto insertion = std::lower_bound(
+            order.begin(), order.end(), category,
+            [this](std::uint32_t index, std::uint16_t value) {
+                return records_[index].category_id < value;
+            });
+        const auto offset =
+            static_cast<std::uint32_t>(std::distance(order.begin(), insertion));
+        category_slices_.emplace(category, CategorySlice{offset, offset});
     }
 }
 

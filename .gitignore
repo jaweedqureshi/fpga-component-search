@@ -3,6 +3,10 @@
 
 /build/
 /obj_dir/
+/data/catalog_50k.json
+/data/catalog_100000.json
+/reports/query_execution_report.csv
+/reports/query_execution_summary.md
 
 *.vcd
 *.fst

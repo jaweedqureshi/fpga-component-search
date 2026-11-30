@@ -35,6 +35,7 @@ DEMO_WORKER_SOURCES := sim/query_api_worker.cpp sim/host_dma_sim.cpp \
 DEMO_WORKER_HEADERS := sim/host_dma_sim.hpp sim/dma_contract.h \
 	sim/record_types.hpp sim/record_codec.hpp sim/data_loader.hpp \
 	sim/golden_model.hpp
+BENCH_CATALOG := data/catalog_50k.json
 CXX ?= c++
 
 .PHONY: all build build-multi8 build-multi16 build-dma8 build-dma16 lint \
@@ -42,7 +43,8 @@ CXX ?= c++
 	test test-single test-multi8 \
 	test-multi16 test-multi test-dma-sim test-scale test-scale-10k test-scale-100k \
 	test-multi-scale test-multi-10k test-multi-50k build-demo-api \
-	run-demo-api run-demo-api-local test-demo-api clean
+	run-demo-api run-demo-api-local test-demo-api generate-bench-data \
+	run-bench-suite run-bench-suite-local clean
 
 all: test
 
@@ -183,6 +185,25 @@ test-demo-api: build-demo-api
 	server_pid=$$!; \
 	trap 'kill -TERM "$$server_pid" 2>/dev/null || true; wait "$$server_pid" 2>/dev/null || true' EXIT INT TERM; \
 	python3 scripts/demo_api_smoke.py http://127.0.0.1:18080; \
+	kill -TERM "$$server_pid"; \
+	wait "$$server_pid"; \
+	trap - EXIT INT TERM
+
+generate-bench-data:
+	python3 scripts/generate_bench_catalog.py \
+		--count 50000 --output $(BENCH_CATALOG)
+
+run-bench-suite:
+	docker compose run --rm sim make run-bench-suite-local
+
+run-bench-suite-local: generate-bench-data build-demo-api
+	@set -eu; \
+	./$(DEMO_SERVER_TARGET) --port 18081 \
+		--worker8 $(abspath $(DEMO8_TARGET)) \
+		--worker16 $(abspath $(DEMO16_TARGET)) & \
+	server_pid=$$!; \
+	trap 'kill -TERM "$$server_pid" 2>/dev/null || true; wait "$$server_pid" 2>/dev/null || true' EXIT INT TERM; \
+	python3 sim/run_benchmark_suite.py; \
 	kill -TERM "$$server_pid"; \
 	wait "$$server_pid"; \
 	trap - EXIT INT TERM

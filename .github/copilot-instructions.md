@@ -92,11 +92,16 @@ multi-lane/DMA simulator; it does not change RTL behavior.
 - `sim/host_dma_sim.*` and `sim/tb_dma_dispatch.cpp`: ping-pong DMA staging,
   host dispatch, and 8-/16-lane hit-set and cycle verification.
 - `sim/demo_dataset.*`: CSV/JSON or deterministic record loading and the
-  category-to-contiguous-slice index for Approach C.
+  category-to-contiguous-slice index for Approach C, including declared empty
+  category slices in JSON catalog metadata.
 - `sim/query_api_server.cpp` and `sim/query_api_worker.cpp`: local HTTP query
   translation and lane-specific Verilator workers with golden-model checks.
 - `scripts/demo_api_smoke.py`: HTTP load, automatic mode selection, hit-set,
   and clean-shutdown smoke test.
+- `scripts/generate_bench_catalog.py` and `data/client_queries.json`: seeded
+  50,000-record benchmark catalog generator and portable client query suite.
+- `sim/run_benchmark_suite.py`: two-lane-count API benchmark and CSV/Markdown
+  report exporter.
 - `sim/record_types.hpp`: shared record and query data types.
 - `sim/record_codec.hpp` / `sim/record_codec.cpp`: 512-bit record packing and
   IEEE-754 float64 bit conversion.
@@ -148,6 +153,15 @@ the DMA exercise; `--batch-size` and `--hit-fifo-capacity` are also available.
 indexed categories, otherwise B when the selected batch is smaller than the
 dataset, and A for a dataset fitting in one batch. The API does not accept a
 caller-selected approach. Its CSV/JSON load paths are restricted to `data/`.
+`make generate-bench-data` creates the ignored deterministic 50,000-record
+catalog; `make run-bench-suite` runs the portable 42-query suite at 8 and 16
+lanes and writes ignored CSV/Markdown reports under `reports/`. The synthetic
+catalog generator supports up to 100,000 records, while the current simulated
+engine remains limited to 50,000. The HTTP translator accepts inverted numeric
+price bounds as an empty result, matching the comparator/golden-model behavior.
+Exact `sku_query` is implemented in RTL; `sku_prefix` is host-postfiltered by
+the API worker and checked against the corresponding C++ golden-model
+predicate, without changing the RTL comparator.
 `make build` builds the single-lane testbench; `make build-multi8` and
 `make build-multi16` build the multi-lane variants. `make clean` removes
 `build/obj_dir`. Rebuild the image with `--build` whenever Dockerfile or

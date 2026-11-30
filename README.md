@@ -138,12 +138,13 @@ curl -s -X POST http://127.0.0.1:8080/v1/load \
   -d '{"source":"csv","path":"data/records_components.csv"}'
 ```
 
-JSON catalogs are arrays of record objects (or `{"records":[...]}`), with
-`record_id`, ASCII `mpn`, hexadecimal or integer `sku`, `category_id`,
+JSON catalogs are arrays of record objects or objects with a `records` array,
+with `record_id`, ASCII `mpn`, hexadecimal or integer `sku`, `category_id`,
 `supplier_id`, `flags_hex`, and either a three-element `params` array or
 `param0`/`param1`/`param2` fields. Parameters may be JSON numbers or exact
-`bits:<16-hex-digits>` strings. Deterministic generated catalogs use the same
-seed CSV:
+`bits:<16-hex-digits>` strings. An object may also declare a `categories` array
+of category IDs; IDs with no records get an explicit empty `[start,end)` slice.
+Deterministic generated catalogs use the same seed CSV:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8080/v1/load \
@@ -169,6 +170,13 @@ curl -s -X POST http://127.0.0.1:8080/v1/search \
   -d '{"min_price":1.0,"max_price":2.0,"batch_size":8,"lanes":16}'
 ```
 
+`sku_query` performs an exact 32-bit SKU lookup. `sku_prefix` accepts 1–8 hex
+digits and is mutually exclusive with `sku_query`. Since the RTL comparator
+supports exact SKU matching only, the demo executes the other enabled hardware
+filters and applies the SKU-prefix predicate in the host worker; reported
+compute/DMA cycles include the candidate scan and are not masked-SKU hardware
+timings.
+
 Search responses include matching indices and record fields, the selected
 approach and reason, `golden_model_match`, mismatch count, and compute/DMA
 cycle telemetry. Each request is checked against the C++ golden model before
@@ -178,6 +186,47 @@ unknown-category, generated-catalog, and clean-shutdown smoke test with:
 ```sh
 docker compose run --rm sim make test-demo-api
 ```
+
+## Large client-query benchmark
+
+Generate the reproducible 50,000-record benchmark catalog and run the complete
+client query suite on both lane counts:
+
+```sh
+make generate-bench-data
+make run-bench-suite
+```
+
+`run-bench-suite` runs inside the existing `sim` container, starts a temporary
+local API instance, loads `data/catalog_50k.json`, and executes every request
+in `data/client_queries.json` with 8 and 16 lanes. The generator also accepts
+`--count` values through 100,000, but the current simulator/API memory depth
+supports searches of at most 50,000 records. The generated catalog and reports
+are ignored build outputs so they do not add large data files to Git.
+
+The catalog has deterministic weighted category distributions, unique SKU and
+MPN identifiers, shared MPN families, two deterministic `DUAL-` MPN records,
+finite FP64 parameter values, and an explicit empty category. The client suite
+covers category-only, exact SKU/MPN, partial SKU/MPN prefixes, combined
+filters, full sweeps, micro-batches, unknown and empty categories, and
+impossible/inverted price ranges. Both `DUAL001` and `DUAL002` return exactly
+two records. The API's worker checks every returned hit set against the C++
+golden model before the runner records `PASS`.
+
+The runner exports spreadsheet-ready rows to
+`reports/query_execution_report.csv` and aggregate results to
+`reports/query_execution_summary.md`. Each CSV row includes the raw request,
+lane count, selected approach and reason, category slice or batch plan, scan
+count, compute/DMA/wall cycles, HTTP wall time, completion state, hit samples,
+and golden-model parity.
+
+Latest benchmark verification: **PASS**, all 84 query executions (42 templates
+on each lane count) had zero golden-model mismatches. Each partial SKU prefix
+returned 256 records, and both dual-hit queries returned exactly two on both
+lane counts. The 8-lane run reported 246,454 total wall cycles and 79,446 DMA
+transfer cycles; the 16-lane run reported 143,329 total wall cycles and 59,736
+DMA transfer cycles. Large category-only searches returned 12,000, 8,000, and
+6,000 hits, and the declared empty category completed as an empty C slice.
 
 Run strict RTL lint on both comparator and multi-lane tops (including 8- and
 16-lane elaborations):

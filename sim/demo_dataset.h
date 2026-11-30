@@ -28,8 +28,10 @@ public:
     bool loaded() const { return !records_.empty(); }
 
 private:
-    void set_records(std::vector<phase1::Record> records);
-    void build_category_index();
+    void set_records(std::vector<phase1::Record> records,
+                     const std::vector<std::uint16_t>& declared_categories = {});
+    void build_category_index(
+        const std::vector<std::uint16_t>& declared_categories);
 
     std::vector<phase1::Record> records_;
     std::map<std::uint16_t, CategorySlice> category_slices_;

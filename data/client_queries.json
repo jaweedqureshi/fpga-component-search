@@ -1,0 +1,53 @@
+{
+  "suite": "fpga-component-search-client-benchmark-v1",
+  "queries": [
+    {"query_id":"CAT001","query_type":"category_only","request":{"category_id":1101}},
+    {"query_id":"CAT002","query_type":"category_only","request":{"category_id":1102,"min_price":0.0,"max_price":500.24}},
+    {"query_id":"CAT003","query_type":"category_only","request":{"category_id":1103}},
+    {"query_id":"CAT004","query_type":"category_only","request":{"category_id":1114}},
+
+    {"query_id":"SKU001","query_type":"exact_sku","request":{"sku_query":"50000000"}},
+    {"query_id":"SKU002","query_type":"exact_sku","request":{"sku_query":"50002EE0"}},
+    {"query_id":"SKU003","query_type":"exact_sku","request":{"sku_query":"50004E20"}},
+    {"query_id":"SKU004","query_type":"exact_sku","request":{"sku_query":"5000007B"}},
+
+    {"query_id":"MPN001","query_type":"exact_mpn","request":{"mpn":"MCU-0000000000"}},
+    {"query_id":"MPN002","query_type":"exact_mpn","request":{"mpn":"MCU-0000012000"}},
+    {"query_id":"MPN003","query_type":"exact_mpn","request":{"mpn":"SEN-0000020000"}},
+    {"query_id":"MPN004","query_type":"exact_mpn","request":{"mpn":"PWR-0000031000"}},
+
+    {"query_id":"PMN001","query_type":"partial_mpn","request":{"mpn":"MCU-"}},
+    {"query_id":"PMN002","query_type":"partial_mpn","request":{"mpn":"SEN-"}},
+    {"query_id":"PMN003","query_type":"partial_mpn","request":{"mpn":"PWR-"}},
+    {"query_id":"PMN004","query_type":"partial_mpn","request":{"mpn":"RES-"}},
+    {"query_id":"PMN005","query_type":"partial_mpn","request":{"mpn":"MCU-","mpn_mask":"FFFF"}},
+    {"query_id":"PMN006","query_type":"partial_mpn","request":{"mpn":"MCU-0000"}},
+    {"query_id":"DUAL002","query_type":"partial_mpn","request":{"mpn":"DUAL-"}},
+
+    {"query_id":"SKU-PART001","query_type":"partial_sku","request":{"sku_prefix":"500000"}},
+    {"query_id":"SKU-PART002","query_type":"partial_sku","request":{"sku_prefix":"50002E"}},
+    {"query_id":"DUAL001","query_type":"partial_sku","request":{"sku_prefix":"500000","mpn":"DUAL-"}},
+
+    {"query_id":"MUL001","query_type":"multi_filter","request":{"category_id":1101,"min_price":0.0,"max_price":25.0,"mpn":"MCU-","flags_value":"00","flags_mask":"FF","supplier_id":1}},
+    {"query_id":"MUL002","query_type":"multi_filter","request":{"category_id":1102,"min_price":25.0,"max_price":100.0,"mpn":"MCU-","supplier_id":2}},
+    {"query_id":"MUL003","query_type":"multi_filter","request":{"category_id":1103,"min_price":50.0,"max_price":250.0,"mpn":"SEN-","flags_value":"0A","flags_mask":"FF"}},
+    {"query_id":"MUL004","query_type":"multi_filter","request":{"category_id":1104,"max_price":10.0,"mpn":"SEN-","supplier_id":4}},
+    {"query_id":"MUL005","query_type":"multi_filter","request":{"category_id":1105,"min_price":100.0,"max_price":300.0,"mpn":"PWR-","flags_value":"20","flags_mask":"FF"}},
+    {"query_id":"MUL006","query_type":"multi_filter","request":{"category_id":1106,"min_price":0.0,"max_price":500.24,"mpn":"RES-","supplier_id":7}},
+    {"query_id":"MUL007","query_type":"multi_filter","request":{"category_id":1107,"min_price":5.0,"max_price":50.0,"mpn":"CON-","flags_value":"07","flags_mask":"FF"}},
+    {"query_id":"MUL008","query_type":"multi_filter","request":{"category_id":1108,"min_price":0.0,"max_price":2.0,"mpn":"MCU-","supplier_id":1}},
+    {"query_id":"MUL009","query_type":"multi_filter","request":{"category_id":1111,"min_price":10.0,"max_price":200.0,"mpn":"PWR-","supplier_id":12}},
+    {"query_id":"MUL010","query_type":"multi_filter","request":{"category_id":1121,"min_price":1.0,"max_price":500.24,"mpn":"MIX-","flags_value":"7F","flags_mask":"FF"}},
+
+    {"query_id":"EDGE001","query_type":"edge_case","request":{"category_id":65000}},
+    {"query_id":"EDGE002","query_type":"edge_case","request":{"category_id":1099}},
+    {"query_id":"EDGE003","query_type":"edge_case","request":{"min_price":100.0,"max_price":1.0}},
+    {"query_id":"EDGE004","query_type":"edge_case","request":{"batch_size":50000}},
+    {"query_id":"EDGE005","query_type":"edge_case","request":{"batch_size":512}},
+    {"query_id":"EDGE006","query_type":"edge_case","request":{"sku_query":"FFFFFFFF"}},
+    {"query_id":"EDGE007","query_type":"edge_case","request":{"min_price":1000.0,"max_price":2000.0}},
+    {"query_id":"EDGE008","query_type":"edge_case","request":{"flags_value":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","flags_mask":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"}},
+    {"query_id":"EDGE009","query_type":"edge_case","request":{"category_id":1101,"min_price":10.0,"max_price":9.0}},
+    {"query_id":"EDGE010","query_type":"edge_case","request":{"category_id":1116,"mpn":"RES-","min_price":0.0,"max_price":500.24}}
+  ]
+}

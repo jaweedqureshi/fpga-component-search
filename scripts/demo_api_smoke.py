@@ -90,6 +90,15 @@ def main():
     assert unknown_category["telemetry"]["scan_records"] == 29
     print("PASS unknown category: approach A, no false hits")
 
+    inverted_price = check_search(
+        base_url,
+        {"min_price": 5.0, "max_price": 1.0, "lanes": 8},
+        "A",
+        0,
+    )
+    assert inverted_price["golden_model_match"] is True
+    print("PASS inverted price bounds: golden-model zero-hit result")
+
     try:
         request(base_url, "/v1/search", {"approach": "A", "lanes": 8})
     except RuntimeError as error:
@@ -114,17 +123,29 @@ def main():
     assert repeated_category["telemetry"]["scan_records"] == 2
     print("PASS generated dataset: category index and 16-lane search verified")
 
-    json_catalog = [
-        {
-            "record_id": "JSON001",
-            "mpn": "JSON-DEMO",
-            "sku": "A1B2C3D4",
-            "category_id": 42,
-            "supplier_id": 7,
-            "flags_hex": "A5",
-            "params": [1.5, 3.0, 4.5],
-        }
-    ]
+    json_catalog = {
+        "categories": [42, 43],
+        "records": [
+            {
+                "record_id": "JSON001",
+                "mpn": "JSON-DEMO",
+                "sku": "A1B2C3D4",
+                "category_id": 42,
+                "supplier_id": 7,
+                "flags_hex": "A5",
+                "params": [1.5, 3.0, 4.5],
+            },
+            {
+                "record_id": "JSON002",
+                "mpn": "JSON-FAMILY",
+                "sku": "A1B2C3D5",
+                "category_id": 42,
+                "supplier_id": 7,
+                "flags_hex": "A5",
+                "params": [1.5, 3.0, 4.5],
+            },
+        ],
+    }
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".json", prefix=".demo-api-",
         dir="data", delete=False
@@ -137,11 +158,31 @@ def main():
             "/v1/load",
             {"source": "json", "path": os.path.relpath(json_path)},
         )
-        assert json_loaded["record_count"] == 1
-        json_hit = check_search(
-            base_url, {"category_id": 42, "lanes": 8}, "C", 1
+        assert json_loaded["record_count"] == 2
+        empty_category = next(
+            category
+            for category in json_loaded["categories"]
+            if category["category_id"] == 43
         )
-        assert json_hit["matches"][0]["record_id"] == "JSON001"
+        assert empty_category["start"] == empty_category["end"] == 2
+        json_hit = check_search(
+            base_url, {"category_id": 42, "lanes": 8}, "C", 2
+        )
+        assert [match["record_id"] for match in json_hit["matches"]] == [
+            "JSON001",
+            "JSON002",
+        ]
+        partial_sku = check_search(
+            base_url,
+            {"sku_prefix": "A1B2C3", "lanes": 16},
+            "A",
+            2,
+        )
+        assert "host post-filter" in partial_sku["selection_reason"]
+        empty_hit = check_search(
+            base_url, {"category_id": 43, "lanes": 16}, "C", 0
+        )
+        assert empty_hit["telemetry"]["scan_records"] == 0
     finally:
         os.unlink(json_path)
     print("PASS JSON catalog: category index and search verified")

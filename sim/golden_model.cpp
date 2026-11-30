@@ -3,11 +3,35 @@
 #include "record_codec.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <stdexcept>
 
 namespace phase1 {
 
 bool sku_matches(const Record& record, const Query& query) {
     return record.sku == query.sku_query;
+}
+
+bool sku_prefix_match(const Record& record, std::string_view prefix) {
+    if (prefix.empty() || prefix.size() > 8 ||
+        !std::all_of(prefix.begin(), prefix.end(), [](unsigned char digit) {
+            return std::isxdigit(digit) != 0;
+        })) {
+        throw std::invalid_argument("SKU prefix must contain 1 to 8 hex digits");
+    }
+
+    constexpr char digits[] = "0123456789abcdef";
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const auto shift = static_cast<unsigned int>((7 - i) * 4);
+        const auto nibble =
+            static_cast<std::size_t>((record.sku >> shift) & 0x0F);
+        if (digits[nibble] != static_cast<char>(
+                                  std::tolower(static_cast<unsigned char>(
+                                      prefix[i])))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool golden_match(const Record& record, const Query& query) {

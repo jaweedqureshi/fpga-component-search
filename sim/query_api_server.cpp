@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <netinet/in.h>
+#include <optional>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -329,7 +330,8 @@ std::array<std::uint8_t, 14> parse_mpn(const std::string& value) {
     return result;
 }
 
-phase1::Query translate_query(const Json& request, std::uint64_t query_id) {
+phase1::Query translate_query(const Json& request, std::uint64_t query_id,
+                              std::optional<std::string>& sku_prefix) {
     if (request.contains("approach")) {
         throw std::runtime_error(
             "approach is selected automatically and cannot be specified");
@@ -361,9 +363,6 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id) {
             request.contains("max_price")
                 ? parse_threshold(request.at("max_price"), "max_price")
                 : std::numeric_limits<double>::infinity();
-        if (query.param_min[0] > query.param_max[0]) {
-            throw std::runtime_error("min_price must not exceed max_price");
-        }
     }
     if (request.contains("mpn")) {
         query.mpn_query = parse_mpn(request.at("mpn").get<std::string>());
@@ -378,6 +377,25 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id) {
         }
     } else if (request.contains("mpn_mask")) {
         throw std::runtime_error("mpn_mask requires an mpn query string");
+    }
+    if (request.contains("sku_prefix")) {
+        if (request.contains("sku_query")) {
+            throw std::runtime_error(
+                "sku_prefix and sku_query cannot be used together");
+        }
+        if (!request.at("sku_prefix").is_string()) {
+            throw std::runtime_error("sku_prefix must be a hexadecimal string");
+        }
+        const auto prefix = request.at("sku_prefix").get<std::string>();
+        if (prefix.empty() || prefix.size() > 8 ||
+            !std::all_of(prefix.begin(), prefix.end(),
+                         [](unsigned char digit) {
+                             return std::isxdigit(digit) != 0;
+                         })) {
+            throw std::runtime_error(
+                "sku_prefix must contain 1 to 8 hex digits");
+        }
+        sku_prefix = lower(prefix);
     }
     if (request.contains("sku_query")) {
         const auto& value = request.at("sku_query");
@@ -499,20 +517,25 @@ Json make_worker_request(const phase1::demo::DemoDataset& dataset,
                          const phase1::Query& query,
                          phase1::dma::SearchMode mode,
                          std::uint32_t batch_size, std::uint32_t dma_latency,
-                         std::size_t fifo_capacity, std::size_t lanes) {
+                         std::size_t fifo_capacity, std::size_t lanes,
+                         const std::optional<std::string>& sku_prefix) {
     Json rows = Json::array();
     for (const auto& record : dataset.records()) {
         rows.push_back({{"record_id", record.record_id},
                         {"packed",
                          encode_packed_record(phase1::pack_record(record))}});
     }
-    return {{"records", std::move(rows)},
-            {"query", pack_query(query)},
-            {"mode", static_cast<std::uint8_t>(mode)},
-            {"batch_size", batch_size},
-            {"dma_latency", dma_latency},
-            {"hit_fifo_capacity", fifo_capacity},
-            {"lanes", lanes}};
+    Json worker_request = {{"records", std::move(rows)},
+                           {"query", pack_query(query)},
+                           {"mode", static_cast<std::uint8_t>(mode)},
+                           {"batch_size", batch_size},
+                           {"dma_latency", dma_latency},
+                           {"hit_fifo_capacity", fifo_capacity},
+                           {"lanes", lanes}};
+    if (sku_prefix) {
+        worker_request["sku_prefix"] = *sku_prefix;
+    }
+    return worker_request;
 }
 
 void write_pipe(int fd, const std::string& payload) {
@@ -715,7 +738,8 @@ HttpResponse handle_search(const Json& body,
             "hit_fifo_capacity must be at least the requested lane count");
     }
 
-    auto query = translate_query(body, query_id);
+    std::optional<std::string> sku_prefix;
+    auto query = translate_query(body, query_id, sku_prefix);
     phase1::dma::SearchMode mode;
     std::string reason;
     std::uint32_t scan_records =
@@ -737,9 +761,13 @@ HttpResponse handle_search(const Json& body,
                      ? "category_id is not indexed; scan the dataset with its exact filter"
                      : "dataset fits in one configured batch";
     }
+    if (sku_prefix) {
+        reason += "; SKU prefix is applied as a host post-filter";
+    }
 
     const auto worker_request = make_worker_request(
-        dataset, query, mode, batch_size, dma_latency, fifo_capacity, lanes);
+        dataset, query, mode, batch_size, dma_latency, fifo_capacity, lanes,
+        sku_prefix);
     const auto worker_path =
         std::filesystem::absolute(lanes == 8 ? options.worker8
                                              : options.worker16)
