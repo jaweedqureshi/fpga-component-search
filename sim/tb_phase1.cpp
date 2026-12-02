@@ -120,6 +120,7 @@ void drive(Vrecord_comparator& dut, const phase1::Record& record,
     dut.param2_max = phase1::double_to_bits(query.param_max[2]);
     dut.sku_en = query.sku_en;
     dut.sku_query = query.sku_query;
+    dut.sku_mask = query.sku_mask;
     dut.supplier_en = query.supplier_en;
     dut.supplier_query = query.supplier_query;
     dut.dual_hit_en = query.dual_hit_en;

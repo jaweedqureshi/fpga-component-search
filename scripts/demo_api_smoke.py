@@ -178,7 +178,18 @@ def main():
             "A",
             2,
         )
-        assert "host post-filter" in partial_sku["selection_reason"]
+        assert "compared in the RTL" in partial_sku["selection_reason"]
+        explicit_sku_mask = check_search(
+            base_url,
+            {
+                "sku_query": "A1B2C3D0",
+                "sku_mask": "FFFFFFF0",
+                "lanes": 8,
+            },
+            "A",
+            2,
+        )
+        assert len(explicit_sku_mask["matching_indices"]) == 2
         empty_hit = check_search(
             base_url, {"category_id": 43, "lanes": 16}, "C", 0
         )

@@ -21,7 +21,6 @@
 #include <limits>
 #include <map>
 #include <netinet/in.h>
-#include <optional>
 #include <poll.h>
 #include <sstream>
 #include <stdexcept>
@@ -330,8 +329,7 @@ std::array<std::uint8_t, 14> parse_mpn(const std::string& value) {
     return result;
 }
 
-phase1::Query translate_query(const Json& request, std::uint64_t query_id,
-                              std::optional<std::string>& sku_prefix) {
+phase1::Query translate_query(const Json& request, std::uint64_t query_id) {
     if (request.contains("approach")) {
         throw std::runtime_error(
             "approach is selected automatically and cannot be specified");
@@ -342,6 +340,7 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id,
     query.category_en = false;
     query.sku_en = false;
     query.supplier_en = false;
+    query.sku_mask = 0;
     query.param_en.fill(false);
     query.dual_hit_en = false;
     query.mpn_mask.fill(0);
@@ -379,9 +378,9 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id,
         throw std::runtime_error("mpn_mask requires an mpn query string");
     }
     if (request.contains("sku_prefix")) {
-        if (request.contains("sku_query")) {
+        if (request.contains("sku_query") || request.contains("sku_mask")) {
             throw std::runtime_error(
-                "sku_prefix and sku_query cannot be used together");
+                "sku_prefix cannot be combined with sku_query or sku_mask");
         }
         if (!request.at("sku_prefix").is_string()) {
             throw std::runtime_error("sku_prefix must be a hexadecimal string");
@@ -395,7 +394,16 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id,
             throw std::runtime_error(
                 "sku_prefix must contain 1 to 8 hex digits");
         }
-        sku_prefix = lower(prefix);
+        const auto shift =
+            static_cast<unsigned int>((8 - prefix.size()) * 4);
+        const auto pattern =
+            static_cast<std::uint32_t>(
+                parse_hex_value(prefix, "sku_prefix", 8)
+                << shift);
+        query.sku_query = pattern;
+        query.sku_mask =
+            std::numeric_limits<std::uint32_t>::max() << shift;
+        query.sku_en = true;
     }
     if (request.contains("sku_query")) {
         const auto& value = request.at("sku_query");
@@ -407,7 +415,22 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id,
                 value, "sku_query",
                 std::numeric_limits<std::uint32_t>::max()));
         }
+        if (request.contains("sku_mask")) {
+            const auto& mask = request.at("sku_mask");
+            if (mask.is_string()) {
+                query.sku_mask = static_cast<std::uint32_t>(
+                    parse_hex_value(mask.get<std::string>(), "sku_mask", 8));
+            } else {
+                query.sku_mask = static_cast<std::uint32_t>(parse_unsigned(
+                    mask, "sku_mask",
+                    std::numeric_limits<std::uint32_t>::max()));
+            }
+        } else {
+            query.sku_mask = std::numeric_limits<std::uint32_t>::max();
+        }
         query.sku_en = true;
+    } else if (request.contains("sku_mask")) {
+        throw std::runtime_error("sku_mask requires sku_query");
     }
     if (request.contains("supplier_id")) {
         query.supplier_query = static_cast<std::uint16_t>(parse_unsigned(
@@ -484,6 +507,7 @@ Json pack_query(const phase1::Query& query) {
             {"param_max_bits", std::move(max_bits)},
             {"sku_en", query.sku_en},
             {"sku_query", query.sku_query},
+            {"sku_mask", query.sku_mask},
             {"flags_value", query.flags_value},
             {"flags_mask", query.flags_mask},
             {"supplier_en", query.supplier_en},
@@ -517,25 +541,20 @@ Json make_worker_request(const phase1::demo::DemoDataset& dataset,
                          const phase1::Query& query,
                          phase1::dma::SearchMode mode,
                          std::uint32_t batch_size, std::uint32_t dma_latency,
-                         std::size_t fifo_capacity, std::size_t lanes,
-                         const std::optional<std::string>& sku_prefix) {
+                         std::size_t fifo_capacity, std::size_t lanes) {
     Json rows = Json::array();
     for (const auto& record : dataset.records()) {
         rows.push_back({{"record_id", record.record_id},
                         {"packed",
                          encode_packed_record(phase1::pack_record(record))}});
     }
-    Json worker_request = {{"records", std::move(rows)},
-                           {"query", pack_query(query)},
-                           {"mode", static_cast<std::uint8_t>(mode)},
-                           {"batch_size", batch_size},
-                           {"dma_latency", dma_latency},
-                           {"hit_fifo_capacity", fifo_capacity},
-                           {"lanes", lanes}};
-    if (sku_prefix) {
-        worker_request["sku_prefix"] = *sku_prefix;
-    }
-    return worker_request;
+    return {{"records", std::move(rows)},
+            {"query", pack_query(query)},
+            {"mode", static_cast<std::uint8_t>(mode)},
+            {"batch_size", batch_size},
+            {"dma_latency", dma_latency},
+            {"hit_fifo_capacity", fifo_capacity},
+            {"lanes", lanes}};
 }
 
 void write_pipe(int fd, const std::string& payload) {
@@ -738,8 +757,7 @@ HttpResponse handle_search(const Json& body,
             "hit_fifo_capacity must be at least the requested lane count");
     }
 
-    std::optional<std::string> sku_prefix;
-    auto query = translate_query(body, query_id, sku_prefix);
+    auto query = translate_query(body, query_id);
     phase1::dma::SearchMode mode;
     std::string reason;
     std::uint32_t scan_records =
@@ -761,13 +779,11 @@ HttpResponse handle_search(const Json& body,
                      ? "category_id is not indexed; scan the dataset with its exact filter"
                      : "dataset fits in one configured batch";
     }
-    if (sku_prefix) {
-        reason += "; SKU prefix is applied as a host post-filter";
+    if (body.contains("sku_prefix") || body.contains("sku_mask")) {
+        reason += "; SKU pattern and mask are compared in the RTL";
     }
-
     const auto worker_request = make_worker_request(
-        dataset, query, mode, batch_size, dma_latency, fifo_capacity, lanes,
-        sku_prefix);
+        dataset, query, mode, batch_size, dma_latency, fifo_capacity, lanes);
     const auto worker_path =
         std::filesystem::absolute(lanes == 8 ? options.worker8
                                              : options.worker16)

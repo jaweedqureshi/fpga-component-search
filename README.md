@@ -171,11 +171,11 @@ curl -s -X POST http://127.0.0.1:8080/v1/search \
 ```
 
 `sku_query` performs an exact 32-bit SKU lookup. `sku_prefix` accepts 1–8 hex
-digits and is mutually exclusive with `sku_query`. Since the RTL comparator
-supports exact SKU matching only, the demo executes the other enabled hardware
-filters and applies the SKU-prefix predicate in the host worker; reported
-compute/DMA cycles include the candidate scan and are not masked-SKU hardware
-timings.
+digits and is mutually exclusive with `sku_query`. The translator converts it
+to a 32-bit pattern and mask, which the RTL comparator applies alongside the
+existing MPN pattern/mask comparison. Alternatively, send `sku_query` with an
+explicit hexadecimal `sku_mask`; omitting the mask means exact matching. A
+zero mask is a wildcard.
 
 Search responses include matching indices and record fields, the selected
 approach and reason, `golden_model_match`, mismatch count, and compute/DMA
@@ -222,11 +222,12 @@ and golden-model parity.
 
 Latest benchmark verification: **PASS**, all 84 query executions (42 templates
 on each lane count) had zero golden-model mismatches. Each partial SKU prefix
-returned 256 records, and both dual-hit queries returned exactly two on both
-lane counts. The 8-lane run reported 246,454 total wall cycles and 79,446 DMA
-transfer cycles; the 16-lane run reported 143,329 total wall cycles and 59,736
-DMA transfer cycles. Large category-only searches returned 12,000, 8,000, and
-6,000 hits, and the declared empty category completed as an empty C slice.
+returned 256 hardware-matched records, and both dual-hit queries returned
+exactly two on both lane counts. The 8-lane run reported 221,570 total wall
+cycles and 54,562 DMA transfer cycles; the 16-lane run reported 124,663 total
+wall cycles and 41,070 DMA transfer cycles. Large category-only searches
+returned 12,000, 8,000, and 6,000 hits, and the declared empty category
+completed as an empty C slice.
 
 Run strict RTL lint on both comparator and multi-lane tops (including 8- and
 16-lane elaborations):
@@ -337,8 +338,9 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
 - `data/queries.jsonl` contains one JSON object per query. Its query keys use
   the RTL port names (`category_en`, `category_query`, `mpn_query`,
   `mpn_mask`, the three `paramN_en`/`paramN_min`/`paramN_max` groups,
-  `sku_en`, `sku_query`, `flags_value`, `flags_mask`, `supplier_en`, and
-  `supplier_query`), plus `query_id`, `description`, and `expect_found`.
+  `sku_en`, `sku_query`, `sku_mask`, `flags_value`, `flags_mask`,
+  `supplier_en`, and `supplier_query`), plus `query_id`, `description`, and
+  `expect_found`.
   MPN query strings are ASCII; MPN masks and flag values/masks are hexadecimal.
   The corpus also demonstrates `search_mode` values `"A"` (full scan/unknown
   category), `"B"` (micro-batch), and `"C"` (category slice), plus
@@ -349,9 +351,7 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   matching one record, multiple results, and neither candidate matching.
   Q24-Q36 cover non-dual SKU-only mode, signed zero, infinities, quiet and
   signaling NaNs in records and bounds, and inclusive enabled parameter
-  boundaries.
-  SKU comparison in this RTL phase is exact 32-bit equality; SKU-prefix
-  matching is not implemented because no SKU mask port is present.
+  boundaries. Q37/Q38 cover partial and zero-mask SKU matching.
 - C++ verification is split into `sim/record_codec.*` for record packing and
   float bit conversion, `sim/data_loader.*` for CSV/JSONL input,
   `sim/golden_model.*` for reference matching, `sim/verification_report.*` for
@@ -367,10 +367,11 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
 - The RTL keeps the 512-bit record layout and two registered stages. New
   `category_en`, `sku_en`, `supplier_en`, and `param0_en`/`param1_en`/
   `param2_en` ports pass their respective checks when low. MPN and flags
-  remain masked comparisons; an all-zero mask passes as don't-care. In
-  `dual_hit_en` mode, the part-number condition is
-  `((|mpn_mask) && mpn_match) || (sku_en && sku_match)`, so a zero MPN mask
-  disables only the MPN candidate while SKU uses exact 32-bit equality.
+  remain masked comparisons. SKU uses the same masked-equality operation,
+  `(record & sku_mask) == (sku_query & sku_mask)`. An all-zero mask passes as
+  don't-care in normal matching. In `dual_hit_en` mode, the part-number
+  condition ORs both masked candidates, and zero masks disable their respective
+  candidates.
 - `sim/golden_model.cpp` applies the same checks. The testbench drives the
   query ports directly; Approach B micro-batch exclusions are represented by
   `in_valid=0`, preserving the fixed pipeline schedule. Approach A/C dispatcher
@@ -414,8 +415,8 @@ Latest Yosys 0.33 `stat` results after `memory_dff; memory_collect`:
 
 | Lanes | Per-bank depth | `$mem_v2` cells | Generic hierarchy cells |
 | ---: | ---: | ---: | ---: |
-| 8 | 6,250 | 8 | 1,358 |
-| 16 | 3,125 | 16 | 2,622 |
+| 8 | 6,250 | 8 | 1,390 |
+| 16 | 3,125 | 16 | 2,686 |
 
 Yosys merged each synchronous bank read-data register into its memory cell.
 The 7 unique, non-fatal warnings (19 occurrences per elaboration) report
@@ -427,8 +428,8 @@ cell totals are not FPGA primitive counts.
 The generic 50,000-record hierarchy reports also show 294 `$mux` cells at
 8 lanes and 558 at 16 lanes; memories are still abstract `$mem_v2` cells at
 that stage. Per-module generic counts are 10 cells per `record_bank` (including
-one `$mem_v2`), 63 for `search_dispatcher`, and 132 per `record_comparator`.
-The comparator count doubles from 8 to 16 instances (1,056 to 2,112 cells).
+one `$mem_v2`), 63 for `search_dispatcher`, and 136 per `record_comparator`.
+The comparator count doubles from 8 to 16 instances (1,088 to 2,176 cells).
 The `multi_lane_engine` module reports 176 and 320 cells respectively,
 including its submodule instances.
 
@@ -445,8 +446,8 @@ to iCE40 LUTs, carry cells, and flip-flops. Latest `synth_ice40` results:
 
 | Lanes | Total cells | Wire bits | `SB_RAM40_4K` | `SB_LUT4` | `SB_CARRY` | `SB_DFF*` family |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 64,951 | 333,049 | 6,656 | 48,259 | 4,189 | 5,847 |
-| 16 | 122,199 | 451,991 | 6,656 | 96,980 | 7,862 | 10,701 |
+| 8 | 65,009 | 333,912 | 6,656 | 48,348 | 4,158 | 5,847 |
+| 16 | 122,348 | 453,349 | 6,656 | 97,129 | 7,862 | 10,701 |
 
 The RAM-block count remains constant because total storage stays at 50,000
 records; doubling lanes increases comparator and control logic. The 6,656

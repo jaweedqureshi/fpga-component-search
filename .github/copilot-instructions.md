@@ -7,7 +7,7 @@ component records, simulated with Verilator and checked against a C++ golden
 model. Keep the workflow isolated in Docker Compose so it can be used on
 macOS with Docker Desktop, including Apple Silicon and amd64 hosts.
 The optional HTTP demo is a localhost-only interface to the existing C++
-multi-lane/DMA simulator; it does not change RTL behavior.
+multi-lane/DMA simulator, including RTL-evaluated masked SKU matching.
 
 ## Architecture and behavior
 
@@ -21,13 +21,12 @@ multi-lane/DMA simulator; it does not change RTL behavior.
   - Bits `[511:496]`: 16-bit category.
 - Query criteria are separate inputs. `category_en`, `sku_en`,
   `supplier_en`, and `param0_en`/`param1_en`/`param2_en` disable their
-  respective checks when low. MPN and flags use masked equality:
-  `(record & mask) == (query & mask)`; zero masks pass as don't-care.
-- SKU comparison is exact 32-bit equality; there is no SKU-prefix mask port.
-  With `dual_hit_en`, the part-number condition is
-  `((|mpn_mask) && mpn_match) || (sku_en && sku_match)`, so zero MPN mask
-  disables the MPN candidate in dual-hit mode. Category, supplier, flags, and
-  enabled ranges remain ANDed with this condition.
+  respective checks when low. SKU, MPN, and flags use masked equality:
+  `(record & mask) == (query & mask)`; zero masks are don't-care.
+- With `dual_hit_en`, the part-number condition is
+  `((|mpn_mask) && mpn_match) || (sku_en && (|sku_mask) && sku_match)`, so
+  zero masks disable that candidate in dual-hit mode. Category, supplier,
+  flags, and enabled ranges remain ANDed with this condition.
 - Each enabled float parameter must be within its query's inclusive min/max
   range. NaN comparisons do not match. RTL uses bitwise IEEE-754 ordering
   rather than `$bitstoreal`/`real` operators.
@@ -37,7 +36,8 @@ multi-lane/DMA simulator; it does not change RTL behavior.
   bank per lane. `NUM_LANES` is configurable (the test suite builds 8 and 16);
   `MEM_DEPTH` defaults to 50,000. Records are interleaved across banks by
   global index, each bank reads one 512-bit record per cycle, and the bank's
-  one-cycle read-valid feeds the unchanged comparator pipeline.
+  one-cycle read-valid feeds the comparator's two registered stages, retaining
+  the three-edge bank-to-result path.
 - `rtl/record_bank.sv` uses synchronous enabled reads/writes; the memory and
   read-data register are not reset, preserving RAM inference. Its
   `ram_style="block"` attribute is only a synthesis hint. One bank-read cycle
@@ -157,11 +157,10 @@ caller-selected approach. Its CSV/JSON load paths are restricted to `data/`.
 catalog; `make run-bench-suite` runs the portable 42-query suite at 8 and 16
 lanes and writes ignored CSV/Markdown reports under `reports/`. The synthetic
 catalog generator supports up to 100,000 records, while the current simulated
-engine remains limited to 50,000. The HTTP translator accepts inverted numeric
-price bounds as an empty result, matching the comparator/golden-model behavior.
-Exact `sku_query` is implemented in RTL; `sku_prefix` is host-postfiltered by
-the API worker and checked against the corresponding C++ golden-model
-predicate, without changing the RTL comparator.
+engine remains limited to 50,000. SKU and MPN searches use pattern/mask
+registers in the comparator; zero masks are wildcards. The HTTP translator
+compiles `sku_prefix` into SKU pattern/mask bits. Inverted numeric price bounds
+remain empty results in both RTL and the golden model.
 `make build` builds the single-lane testbench; `make build-multi8` and
 `make build-multi16` build the multi-lane variants. `make clean` removes
 `build/obj_dir`. Rebuild the image with `--build` whenever Dockerfile or
@@ -233,11 +232,11 @@ configurations with zero warnings. The isolated Yosys 0.33 container parsed
 the RTL and reported one `$mem_v2` per lane in the generic flow. An iCE40
 architecture mapping is also available, but no specific device fit or timing
 result is available.
-The generic hierarchy reports 1,358 cells for 8 lanes and 2,622 for 16 lanes.
+The generic hierarchy reports 1,390 cells for 8 lanes and 2,686 for 16 lanes.
 Yosys 0.33 needs deferred `read_verilog` plus `chparam` before `hierarchy`;
 the direct `hierarchy -chparam` sequence asserts in that packaged version.
 The `synth_ice40` report at 50,000 records maps to 6,656 `SB_RAM40_4K` blocks
-for either lane count; LUT4 counts are 48,259 (8 lanes) and 96,980 (16 lanes).
+for either lane count; LUT4 counts are 48,348 (8 lanes) and 97,129 (16 lanes).
 This exceeds a single iCE40 device's BRAM capacity. Non-fatal warnings cover
 lane-local arrays lowered to registers and an ABC combinational-network note;
 the synthesis check reports no structural problems.

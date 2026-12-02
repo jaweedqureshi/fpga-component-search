@@ -18,6 +18,7 @@ module record_comparator (
     input  logic [63:0]  param2_max,
     input  logic         sku_en,
     input  logic [31:0]  sku_query,
+    input  logic [31:0]  sku_mask,
     input  logic [143:0] flags_value,
     input  logic [143:0] flags_mask,
     input  logic         supplier_en,
@@ -80,10 +81,11 @@ module record_comparator (
             !category_en || (record_data[511:496] == category_query);
         mpn_match =
             (record_data[495:384] & mpn_mask) == (mpn_query & mpn_mask);
-        sku_match = record_data[191:160] == sku_query;
+        sku_match =
+            (record_data[191:160] & sku_mask) == (sku_query & sku_mask);
         if (dual_hit_en) begin
             part_number_match = ((|mpn_mask) && mpn_match) ||
-                                (sku_en && sku_match);
+                                (sku_en && (|sku_mask) && sku_match);
         end else begin
             part_number_match = mpn_match && (!sku_en || sku_match);
         end

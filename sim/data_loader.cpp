@@ -405,6 +405,10 @@ std::vector<Query> load_queries_jsonl(const std::string& path) {
             if (!sku_wildcard) {
                 query.sku_query = json_hex_u32(json, "sku_query");
             }
+            query.sku_mask =
+                json.contains("sku_mask")
+                    ? json_hex_u32(json, "sku_mask")
+                    : (sku_wildcard ? 0U : 0xFFFFFFFFU);
             query.mpn_query = parse_mpn(json_string(json, "mpn_query"),
                                         "mpn_query");
             query.mpn_mask = parse_mpn_mask(json_string(json, "mpn_mask"));

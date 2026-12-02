@@ -1,5 +1,4 @@
 #include "Vmulti_lane_engine.h"
-#include "golden_model.hpp"
 #include "host_dma_sim.hpp"
 #include "record_codec.hpp"
 #include "verilated.h"
@@ -7,7 +6,6 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -122,6 +120,7 @@ phase1::Query decode_query(const Json& value) {
     }
     query.sku_en = value.at("sku_en").get<bool>();
     query.sku_query = value.at("sku_query").get<std::uint32_t>();
+    query.sku_mask = value.at("sku_mask").get<std::uint32_t>();
     query.flags_value =
         decode_bytes<18>(value.at("flags_value"), "flags_value");
     query.flags_mask = decode_bytes<18>(value.at("flags_mask"), "flags_mask");
@@ -177,57 +176,18 @@ Json run(const Json& request) {
                 request.at("mode").get<std::uint8_t>()),
             config.batch_size});
 
-    std::vector<phase1::dma::HitIndexEntry> filtered_hits;
-    std::vector<std::uint32_t> expected_indices;
-    const auto has_prefix = request.contains("sku_prefix");
-    const auto prefix =
-        has_prefix ? request.at("sku_prefix").get<std::string>() : std::string{};
-    const auto engine_match =
-        result.completion.error.empty() &&
-        (result.completion.status == phase1::dma::CompletionStatus::Complete ||
-         result.completion.status == phase1::dma::CompletionStatus::EmptySlice);
-    if (has_prefix) {
-        for (const auto& hit : result.completion.hits) {
-            if (hit.global_record_index >= records.size()) {
-                throw std::runtime_error("worker returned an invalid hit index");
-            }
-            if (phase1::sku_prefix_match(
-                    records[hit.global_record_index], prefix)) {
-                filtered_hits.push_back(hit);
-            }
-        }
-        for (std::size_t index = 0; index < records.size(); ++index) {
-            if (phase1::golden_match(records[index], query) &&
-                phase1::sku_prefix_match(records[index], prefix)) {
-                expected_indices.push_back(
-                    static_cast<std::uint32_t>(index));
-            }
-        }
-    }
-    std::vector<std::uint32_t> actual_indices;
-    const auto& reported_hits =
-        has_prefix ? filtered_hits : result.completion.hits;
-    for (const auto& hit : reported_hits) {
-        actual_indices.push_back(hit.global_record_index);
-    }
-    std::sort(actual_indices.begin(), actual_indices.end());
-    std::sort(expected_indices.begin(), expected_indices.end());
-    const bool prefix_match =
-        !has_prefix || actual_indices == expected_indices;
-    const bool golden_match = engine_match && prefix_match;
-
     Json hits = Json::array();
-    for (const auto& hit : reported_hits) {
+    for (const auto& hit : result.completion.hits) {
         hits.push_back({{"index", hit.global_record_index},
                         {"lane", hit.lane},
                         {"batch_index", hit.batch_index}});
     }
-    auto error = result.completion.error;
-    if (!prefix_match && error.empty()) {
-        error = "SKU-prefix result differs from the C++ golden model";
-    }
+    const bool golden_match =
+        result.completion.error.empty() &&
+        (result.completion.status == phase1::dma::CompletionStatus::Complete ||
+         result.completion.status == phase1::dma::CompletionStatus::EmptySlice);
     return {{"status", status_name(result.completion.status)},
-            {"error", error},
+            {"error", result.completion.error},
             {"golden_model_match", golden_match},
             {"hit_set_mismatches", golden_match ? 0 : 1},
             {"hits", std::move(hits)},

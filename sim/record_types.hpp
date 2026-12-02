@@ -29,6 +29,7 @@ struct Query {
     std::array<double, 3> param_max{};
     std::array<bool, 3> param_en{{true, true, true}};
     std::uint32_t sku_query = 0;
+    std::uint32_t sku_mask = 0xFFFFFFFFU;
     bool sku_en = true;
     std::array<std::uint8_t, 18> flags_value{};
     std::array<std::uint8_t, 18> flags_mask{};
