@@ -7,19 +7,26 @@
 #include <arpa/inet.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fcntl.h>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sstream>
@@ -28,8 +35,10 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -39,6 +48,10 @@ constexpr std::size_t kMaxHttpBodyBytes = 1024 * 1024;
 constexpr std::uint32_t kDefaultBatchSize = 256;
 constexpr std::uint32_t kDefaultDmaLatency = 8;
 constexpr std::size_t kDefaultFifoCapacity = 64;
+constexpr std::size_t kDefaultCoalesceBatchCap = 8;
+constexpr std::size_t kDefaultSearchQueueCap = 256;
+constexpr std::uint32_t kDefaultCoalesceWindowMs = 3;
+constexpr std::size_t kMaxWorkerResponseBytes = 128 * 1024 * 1024;
 
 volatile std::sig_atomic_t shutdown_requested = 0;
 
@@ -58,6 +71,27 @@ struct ServerOptions {
     std::uint16_t port = 8080;
     std::string worker8 = "build/obj_dir/demo8/Vmulti_lane_engine";
     std::string worker16 = "build/obj_dir/demo16/Vmulti_lane_engine";
+    std::size_t coalesce_batch_cap = kDefaultCoalesceBatchCap;
+    std::size_t search_queue_cap = kDefaultSearchQueueCap;
+    std::uint32_t coalesce_window_ms = kDefaultCoalesceWindowMs;
+};
+
+struct SearchJob {
+    std::shared_ptr<const phase1::demo::DemoDataset> dataset;
+    phase1::Query query;
+    phase1::dma::SearchMode mode = phase1::dma::SearchMode::FullSweep;
+    std::string selection_reason;
+    std::string query_id;
+    std::string dedupe_key;
+    std::size_t lanes = 8;
+    std::uint32_t batch_size = kDefaultBatchSize;
+    std::uint32_t dma_latency = kDefaultDmaLatency;
+    std::size_t fifo_capacity = kDefaultFifoCapacity;
+    std::uint32_t scan_records = 0;
+    bool include_matches = true;
+    std::chrono::steady_clock::time_point queued_at;
+    double queue_wait_ms = 0;
+    std::promise<HttpResponse> response;
 };
 
 void handle_signal(int) {
@@ -204,6 +238,8 @@ const char* reason_phrase(int status) {
             return "Payload Too Large";
         case 500:
             return "Internal Server Error";
+        case 503:
+            return "Service Unavailable";
         default:
             return "Error";
     }
@@ -333,6 +369,10 @@ phase1::Query translate_query(const Json& request, std::uint64_t query_id) {
     if (request.contains("approach")) {
         throw std::runtime_error(
             "approach is selected automatically and cannot be specified");
+    }
+    if (request.contains("queries")) {
+        throw std::runtime_error(
+            "POST /v1/search accepts one query per request");
     }
     phase1::Query query;
     query.query_id = "HTTP-" + std::to_string(query_id);
@@ -537,10 +577,17 @@ std::string encode_bytes_hex(const std::uint8_t* bytes, std::size_t count) {
     return encoded;
 }
 
+struct WorkerQuery {
+    phase1::Query query;
+    phase1::dma::SearchMode mode = phase1::dma::SearchMode::FullSweep;
+    std::uint32_t batch_size = kDefaultBatchSize;
+    bool include_matches = false;
+};
+
 Json make_worker_request(const phase1::demo::DemoDataset& dataset,
-                         const phase1::Query& query,
-                         phase1::dma::SearchMode mode,
-                         std::uint32_t batch_size, std::uint32_t dma_latency,
+                         const std::vector<WorkerQuery>& queries,
+                         std::uint32_t load_batch_size,
+                         std::uint32_t dma_latency,
                          std::size_t fifo_capacity, std::size_t lanes) {
     Json rows = Json::array();
     for (const auto& record : dataset.records()) {
@@ -548,10 +595,17 @@ Json make_worker_request(const phase1::demo::DemoDataset& dataset,
                         {"packed",
                          encode_packed_record(phase1::pack_record(record))}});
     }
+    Json encoded_queries = Json::array();
+    for (const auto& entry : queries) {
+        encoded_queries.push_back(
+            {{"query", pack_query(entry.query)},
+             {"mode", static_cast<std::uint8_t>(entry.mode)},
+             {"batch_size", entry.batch_size},
+             {"include_matches", entry.include_matches}});
+    }
     return {{"records", std::move(rows)},
-            {"query", pack_query(query)},
-            {"mode", static_cast<std::uint8_t>(mode)},
-            {"batch_size", batch_size},
+            {"queries", std::move(encoded_queries)},
+            {"load_batch_size", load_batch_size},
             {"dma_latency", dma_latency},
             {"hit_fifo_capacity", fifo_capacity},
             {"lanes", lanes}};
@@ -639,7 +693,7 @@ Json run_worker(const std::string& worker_path, const Json& request) {
             break;
         }
         output.append(buffer, static_cast<std::size_t>(count));
-        if (output.size() > 32 * 1024 * 1024) {
+        if (output.size() > kMaxWorkerResponseBytes) {
             ::close(output_pipe[0]);
             ::kill(child, SIGTERM);
             int status = 0;
@@ -690,9 +744,13 @@ std::uint32_t get_bounded_u32(const Json& body, const char* field,
         parse_unsigned(body.at(field), field, maximum));
 }
 
-HttpResponse handle_load(const Json& body, phase1::demo::DemoDataset& dataset) {
+HttpResponse handle_load(
+    const Json& body,
+    std::shared_ptr<const phase1::demo::DemoDataset>& dataset,
+    std::mutex& dataset_mutex) {
+    const auto started = std::chrono::steady_clock::now();
     const auto source = body.at("source").get<std::string>();
-    phase1::demo::DemoDataset new_dataset;
+    auto new_dataset = std::make_shared<phase1::demo::DemoDataset>();
     if (source == "csv" || source == "json") {
         const auto path =
             resolve_data_path(body.at("path").get<std::string>());
@@ -701,7 +759,7 @@ HttpResponse handle_load(const Json& body, phase1::demo::DemoDataset& dataset) {
             (source == "json" && extension != ".json")) {
             throw std::runtime_error("source does not match the dataset extension");
         }
-        new_dataset.load_file(path.string());
+        new_dataset->load_file(path.string());
     } else if (source == "generate") {
         const auto count = static_cast<std::size_t>(parse_unsigned(
             body.at("count"), "count",
@@ -709,30 +767,42 @@ HttpResponse handle_load(const Json& body, phase1::demo::DemoDataset& dataset) {
         const auto seed = body.contains("seed_path")
                               ? body.at("seed_path").get<std::string>()
                               : "data/records_components.csv";
-        new_dataset.generate(count, resolve_data_path(seed).string());
+        new_dataset->generate(count, resolve_data_path(seed).string());
     } else {
         throw std::runtime_error("source must be csv, json, or generate");
     }
-    dataset = std::move(new_dataset);
+    {
+        std::lock_guard<std::mutex> lock(dataset_mutex);
+        dataset = new_dataset;
+    }
+    const auto elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started)
+            .count();
     Json categories = Json::array();
-    for (const auto& [category_id, slice] : dataset.category_slices()) {
+    for (const auto& [category_id, slice] : new_dataset->category_slices()) {
         categories.push_back({{"category_id", category_id},
                               {"start", slice.start},
                               {"end", slice.end}});
     }
+    std::cout << "Loaded " << new_dataset->records().size()
+              << " records across " << categories.size()
+              << " indexed categories in " << elapsed_ms << " ms\n";
     return {200,
             {{"loaded", true},
-             {"record_count", dataset.records().size()},
+             {"record_count", new_dataset->records().size()},
              {"record_width_bits", 512},
+             {"category_count", categories.size()},
+             {"load_duration_ms", elapsed_ms},
              {"categories", std::move(categories)}}};
 }
 
-HttpResponse handle_search(const Json& body,
-                           const phase1::demo::DemoDataset& dataset,
-                           const ServerOptions& options,
-                           std::uint64_t query_id) {
-    if (!dataset.loaded()) {
-        return {409, {{"error", "load a dataset before searching"}}};
+std::shared_ptr<SearchJob> prepare_search(
+    const Json& body,
+    std::shared_ptr<const phase1::demo::DemoDataset> dataset,
+    std::uint64_t query_id) {
+    if (!dataset || !dataset->loaded()) {
+        throw std::runtime_error("load a dataset before searching");
     }
     const auto lanes = static_cast<std::size_t>(
         get_bounded_u32(body, "lanes", 8, 16));
@@ -756,19 +826,26 @@ HttpResponse handle_search(const Json& body,
         throw std::runtime_error(
             "hit_fifo_capacity must be at least the requested lane count");
     }
+    bool include_matches = true;
+    if (body.contains("include_matches")) {
+        if (!body.at("include_matches").is_boolean()) {
+            throw std::runtime_error("include_matches must be a boolean");
+        }
+        include_matches = body.at("include_matches").get<bool>();
+    }
 
     auto query = translate_query(body, query_id);
     phase1::dma::SearchMode mode;
     std::string reason;
     std::uint32_t scan_records =
-        static_cast<std::uint32_t>(dataset.records().size());
+        static_cast<std::uint32_t>(dataset->records().size());
     if (query.category_en &&
-        dataset.category_slice(query.category_query) != nullptr) {
+        dataset->category_slice(query.category_query) != nullptr) {
         mode = phase1::dma::SearchMode::CategorySlice;
-        const auto* slice = dataset.category_slice(query.category_query);
+        const auto* slice = dataset->category_slice(query.category_query);
         scan_records = slice->end - slice->start;
         reason = "category_id matches an indexed contiguous category slice";
-    } else if (batch_size < dataset.records().size()) {
+    } else if (batch_size < dataset->records().size()) {
         mode = phase1::dma::SearchMode::MicroBatch;
         reason = query.category_en
                      ? "category_id is not indexed; use configured DMA batches"
@@ -782,63 +859,89 @@ HttpResponse handle_search(const Json& body,
     if (body.contains("sku_prefix") || body.contains("sku_mask")) {
         reason += "; SKU pattern and mask are compared in the RTL";
     }
-    const auto worker_request = make_worker_request(
-        dataset, query, mode, batch_size, dma_latency, fifo_capacity, lanes);
-    const auto worker_path =
-        std::filesystem::absolute(lanes == 8 ? options.worker8
-                                             : options.worker16)
-            .string();
-    Json worker_result;
-    try {
-        worker_result = run_worker(worker_path, worker_request);
-    } catch (const std::exception& error) {
-        return {500, {{"error", error.what()}}};
-    }
+
+    Json canonical_query = pack_query(query);
+    canonical_query["query_id"] = "";
+    auto job = std::make_shared<SearchJob>();
+    job->dataset = std::move(dataset);
+    job->query = std::move(query);
+    job->mode = mode;
+    job->selection_reason = std::move(reason);
+    job->query_id = "HTTP-" + std::to_string(query_id);
+    job->lanes = lanes;
+    job->batch_size = batch_size;
+    job->dma_latency = dma_latency;
+    job->fifo_capacity = fifo_capacity;
+    job->scan_records = scan_records;
+    job->include_matches = include_matches;
+    job->dedupe_key = canonical_query.dump() + "|" +
+                      std::to_string(static_cast<unsigned int>(mode)) + "|" +
+                      std::to_string(batch_size);
+    return job;
+}
+
+HttpResponse make_search_response(const SearchJob& job,
+                                  const Json& worker_result,
+                                  std::size_t coalesced_batch_size,
+                                  std::size_t unique_query_count,
+                                  bool scan_reused,
+                                  double queue_wait_ms) {
     if (!worker_result.at("golden_model_match").get<bool>()) {
         return {500,
                 {{"error", worker_result.value(
                               "error", std::string("golden-model mismatch"))},
                  {"worker_result", worker_result}}};
     }
-
     Json matches = Json::array();
     Json indices = Json::array();
-    for (const auto& hit : worker_result.at("hits")) {
-        const auto index = hit.at("index").get<std::size_t>();
-        if (index >= dataset.records().size()) {
-            throw std::runtime_error("worker returned an invalid record index");
+    if (job.include_matches) {
+        for (const auto& hit : worker_result.at("hits")) {
+            const auto index = hit.at("index").get<std::size_t>();
+            if (index >= job.dataset->records().size()) {
+                throw std::runtime_error(
+                    "worker returned an invalid record index");
+            }
+            const auto& record = job.dataset->records()[index];
+            indices.push_back(index);
+            Json params = Json::array();
+            for (const auto value : record.params) {
+                params.push_back(parameter_json(value));
+            }
+            matches.push_back(
+                {{"index", index},
+                 {"record_id", record.record_id},
+                 {"lane", hit.at("lane")},
+                 {"batch_index", hit.at("batch_index")},
+                 {"mpn", mpn_text(record.mpn)},
+                 {"sku", record.sku},
+                 {"category_id", record.category_id},
+                 {"supplier_id", record.supplier_id},
+                 {"flags_hex",
+                  encode_bytes_hex(record.flags.data(), record.flags.size())},
+                 {"params", std::move(params)}});
         }
-        const auto& record = dataset.records()[index];
-        indices.push_back(index);
-        Json params = Json::array();
-        for (const auto value : record.params) {
-            params.push_back(parameter_json(value));
-        }
-        matches.push_back(
-            {{"index", index},
-             {"record_id", record.record_id},
-             {"lane", hit.at("lane")},
-             {"batch_index", hit.at("batch_index")},
-             {"mpn", mpn_text(record.mpn)},
-             {"sku", record.sku},
-             {"category_id", record.category_id},
-             {"supplier_id", record.supplier_id},
-             {"flags_hex",
-              encode_bytes_hex(record.flags.data(), record.flags.size())},
-             {"params", std::move(params)}});
     }
     return {200,
-            {{"matches", std::move(matches)},
+            {{"query_id", job.query_id},
+             {"matches", std::move(matches)},
              {"matching_indices", std::move(indices)},
-             {"selected_approach", approach_name(mode)},
-             {"selection_reason", reason},
+             {"matches_included", job.include_matches},
+             {"selected_approach", approach_name(job.mode)},
+             {"selection_reason", job.selection_reason},
              {"golden_model_match", true},
              {"hit_set_mismatches", 0},
              {"telemetry",
-              {{"lanes", lanes},
-               {"total_records", dataset.records().size()},
-               {"scan_records", scan_records},
-               {"hit_count", worker_result.at("hits").size()},
+              {{"lanes", job.lanes},
+               {"total_records", job.dataset->records().size()},
+               {"scan_records", job.scan_records},
+               {"records_scanned", scan_reused ? 0 : job.scan_records},
+               {"hit_count", worker_result.at("hit_count")},
+               {"scan_reused", scan_reused},
+               {"coalesced_batch_size", coalesced_batch_size},
+               {"coalesced_unique_queries", unique_query_count},
+               {"coalesced_identical_query",
+                unique_query_count < coalesced_batch_size},
+               {"queue_wait_ms", queue_wait_ms},
                {"batches_completed", worker_result.at("batches_completed")},
                {"active_cycles", worker_result.at("active_cycles")},
                {"compute_cycles", worker_result.at("compute_cycles")},
@@ -851,15 +954,183 @@ HttpResponse handle_search(const Json& body,
                {"record_load", worker_result.at("record_load")}}}}};
 }
 
-HttpResponse handle_request(const HttpRequest& request,
-                            phase1::demo::DemoDataset& dataset,
-                            const ServerOptions& options,
-                            std::uint64_t query_id) {
+class SearchCoalescer {
+public:
+    SearchCoalescer(const ServerOptions& options) : options_(options) {
+        worker_threads_.emplace_back(&SearchCoalescer::run, this);
+        worker_threads_.emplace_back(&SearchCoalescer::run, this);
+    }
+
+    ~SearchCoalescer() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        for (auto& worker : worker_threads_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    }
+
+    HttpResponse submit(const std::shared_ptr<SearchJob>& job) {
+        auto future = job->response.get_future();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                return {503, {{"error", "search queue is shutting down"}}};
+            }
+            if (queue_.size() >= options_.search_queue_cap) {
+                return {503, {{"error", "search queue is full"}}};
+            }
+            job->queued_at = std::chrono::steady_clock::now();
+            queue_.push_back(job);
+        }
+        changed_.notify_all();
+        return future.get();
+    }
+
+private:
+    static bool compatible(const SearchJob& left, const SearchJob& right) {
+        return left.dataset == right.dataset && left.lanes == right.lanes &&
+               left.dma_latency == right.dma_latency &&
+               left.fifo_capacity == right.fifo_capacity;
+    }
+
+    std::size_t compatible_count(const SearchJob& first) const {
+        return static_cast<std::size_t>(std::count_if(
+            queue_.begin(), queue_.end(), [&first](const auto& job) {
+                return compatible(first, *job);
+            }));
+    }
+
+    void run() {
+        while (true) {
+            std::vector<std::shared_ptr<SearchJob>> batch;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                changed_.wait(lock,
+                              [this] { return stopping_ || !queue_.empty(); });
+                if (queue_.empty() && stopping_) {
+                    return;
+                }
+                const auto first = queue_.front();
+                queue_.pop_front();
+                const auto deadline =
+                    std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(options_.coalesce_window_ms);
+                changed_.wait_until(lock, deadline, [this, &first] {
+                    return stopping_ ||
+                           compatible_count(*first) + 1 >=
+                               options_.coalesce_batch_cap;
+                });
+                batch.push_back(first);
+                for (auto current = queue_.begin();
+                     current != queue_.end() &&
+                     batch.size() < options_.coalesce_batch_cap;) {
+                    if (compatible(*first, **current)) {
+                        batch.push_back(*current);
+                        current = queue_.erase(current);
+                    } else {
+                        ++current;
+                    }
+                }
+                const auto dispatched_at = std::chrono::steady_clock::now();
+                for (const auto& job : batch) {
+                    job->queue_wait_ms =
+                        std::chrono::duration<double, std::milli>(
+                            dispatched_at - job->queued_at)
+                            .count();
+                }
+            }
+            process(batch);
+        }
+    }
+
+    void process(const std::vector<std::shared_ptr<SearchJob>>& batch) {
+        try {
+            std::vector<WorkerQuery> queries;
+            std::vector<std::size_t> result_indices;
+            std::vector<std::size_t> first_request_indices;
+            std::unordered_map<std::string, std::size_t> unique_by_key;
+            for (std::size_t request_index = 0;
+                 request_index < batch.size(); ++request_index) {
+                const auto& job = batch[request_index];
+                const auto found = unique_by_key.find(job->dedupe_key);
+                if (found != unique_by_key.end()) {
+                    queries[found->second].include_matches =
+                        queries[found->second].include_matches ||
+                        job->include_matches;
+                    result_indices.push_back(found->second);
+                    continue;
+                }
+                const auto index = queries.size();
+                unique_by_key.emplace(job->dedupe_key, index);
+                queries.push_back(
+                    {job->query, job->mode, job->batch_size,
+                     job->include_matches});
+                result_indices.push_back(index);
+                first_request_indices.push_back(request_index);
+            }
+            const auto& first = *batch.front();
+            const auto worker_request = make_worker_request(
+                *first.dataset, queries, first.batch_size, first.dma_latency,
+                first.fifo_capacity, first.lanes);
+            const auto worker_path =
+                std::filesystem::absolute(first.lanes == 8
+                                               ? options_.worker8
+                                               : options_.worker16)
+                    .string();
+            const auto response = run_worker(worker_path, worker_request);
+            const auto& worker_results = response.at("results");
+            if (!worker_results.is_array() ||
+                worker_results.size() != queries.size()) {
+                throw std::runtime_error(
+                    "worker returned an invalid result batch");
+            }
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                batch[i]->response.set_value(make_search_response(
+                    *batch[i], worker_results.at(result_indices[i]),
+                    batch.size(), queries.size(),
+                    first_request_indices[result_indices[i]] != i,
+                    batch[i]->queue_wait_ms));
+            }
+        } catch (const std::exception& error) {
+            for (const auto& job : batch) {
+                try {
+                    job->response.set_value(
+                        {500, {{"error", error.what()}}});
+                } catch (const std::future_error&) {
+                }
+            }
+        }
+    }
+
+    const ServerOptions& options_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<std::shared_ptr<SearchJob>> queue_;
+    bool stopping_ = false;
+    std::vector<std::thread> worker_threads_;
+};
+
+HttpResponse handle_request(
+    const HttpRequest& request,
+    std::shared_ptr<const phase1::demo::DemoDataset>& dataset,
+    std::mutex& dataset_mutex, SearchCoalescer& coalescer,
+    std::atomic<std::uint64_t>& query_id) {
     if (request.method == "GET" && request.path == "/health") {
+        std::shared_ptr<const phase1::demo::DemoDataset> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(dataset_mutex);
+            snapshot = dataset;
+        }
         return {200,
                 {{"status", "ok"},
-                 {"dataset_loaded", dataset.loaded()},
-                 {"record_count", dataset.records().size()}}};
+                 {"dataset_loaded", snapshot && snapshot->loaded()},
+                 {"record_count",
+                  snapshot ? snapshot->records().size() : std::size_t{0}}}};
     }
     if (request.method != "POST") {
         return {404, {{"error", "route not found"}}};
@@ -875,10 +1146,19 @@ HttpResponse handle_request(const HttpRequest& request,
     }
     try {
         if (request.path == "/v1/load") {
-            return handle_load(body, dataset);
+            return handle_load(body, dataset, dataset_mutex);
         }
         if (request.path == "/v1/search") {
-            return handle_search(body, dataset, options, query_id);
+            std::shared_ptr<const phase1::demo::DemoDataset> snapshot;
+            {
+                std::lock_guard<std::mutex> lock(dataset_mutex);
+                snapshot = dataset;
+            }
+            if (!snapshot || !snapshot->loaded()) {
+                return {409, {{"error", "load a dataset before searching"}}};
+            }
+            const auto id = query_id.fetch_add(1) + 1;
+            return coalescer.submit(prepare_search(body, std::move(snapshot), id));
         }
         return {404, {{"error", "route not found"}}};
     } catch (const std::exception& error) {
@@ -904,6 +1184,28 @@ ServerOptions parse_options(int argc, char** argv) {
             options.worker8 = value;
         } else if (option == "--worker16") {
             options.worker16 = value;
+        } else if (option == "--coalesce-batch-cap") {
+            const auto cap = std::stoul(value);
+            if (cap == 0 || cap > 64) {
+                throw std::runtime_error(
+                    "--coalesce-batch-cap must be between 1 and 64");
+            }
+            options.coalesce_batch_cap = cap;
+        } else if (option == "--search-queue-cap") {
+            const auto cap = std::stoul(value);
+            if (cap == 0 || cap > 4096) {
+                throw std::runtime_error(
+                    "--search-queue-cap must be between 1 and 4096");
+            }
+            options.search_queue_cap = cap;
+        } else if (option == "--coalesce-window-ms") {
+            const auto window = std::stoul(value);
+            if (window > 100) {
+                throw std::runtime_error(
+                    "--coalesce-window-ms must be between 0 and 100");
+            }
+            options.coalesce_window_ms =
+                static_cast<std::uint32_t>(window);
         } else {
             throw std::runtime_error("unknown option: " + option);
         }
@@ -939,9 +1241,15 @@ int serve(const ServerOptions& options) {
     }
 
     std::cout << "Demo API listening on 0.0.0.0:" << options.port
-              << " (lane workers 8 and 16)\n";
-    phase1::demo::DemoDataset dataset;
-    std::uint64_t query_id = 0;
+              << " (lane workers 8 and 16, coalesce cap "
+              << options.coalesce_batch_cap << ", window "
+              << options.coalesce_window_ms << " ms)\n";
+    SearchCoalescer coalescer(options);
+    auto dataset =
+        std::make_shared<const phase1::demo::DemoDataset>();
+    std::mutex dataset_mutex;
+    std::atomic<std::uint64_t> query_id{0};
+    std::vector<std::thread> client_threads;
     while (!shutdown_requested) {
         pollfd event{server, POLLIN, 0};
         const auto ready = ::poll(&event, 1, 250);
@@ -965,21 +1273,28 @@ int serve(const ServerOptions& options) {
             ::close(client);
             throw std::runtime_error("failed to protect client descriptor");
         }
-        HttpResponse response;
-        try {
-            const auto raw = receive_http_request(client);
-            const auto request = parse_http_request(raw);
-            if (request.path == "/v1/search") {
-                ++query_id;
-            }
-            response = handle_request(request, dataset, options, query_id);
-        } catch (const std::exception& error) {
-            response = {400, {{"error", error.what()}}};
-        }
-        send_response(client, response);
-        ::close(client);
+        client_threads.emplace_back(
+            [client, &dataset, &dataset_mutex, &coalescer, &query_id] {
+                HttpResponse response;
+                try {
+                    const auto raw = receive_http_request(client);
+                    const auto request = parse_http_request(raw);
+                    response = handle_request(request, dataset,
+                                              dataset_mutex, coalescer,
+                                              query_id);
+                } catch (const std::exception& error) {
+                    response = {400, {{"error", error.what()}}};
+                }
+                send_response(client, response);
+                ::close(client);
+            });
     }
     ::close(server);
+    for (auto& client_thread : client_threads) {
+        if (client_thread.joinable()) {
+            client_thread.join();
+        }
+    }
     std::cout << "Demo API stopped cleanly\n";
     return 0;
 }

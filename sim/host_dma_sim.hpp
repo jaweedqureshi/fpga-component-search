@@ -21,6 +21,9 @@ public:
                      const std::vector<phase1::Query>& queries);
     DmaSearchResult search(const std::vector<phase1::Record>& records,
                            const QueryParameters& parameters);
+    std::vector<DmaSearchResult> search_batch(
+        const std::vector<phase1::Record>& records,
+        const std::vector<QueryParameters>& parameters);
 
     static bool validate_descriptor(const DmaDescriptor& descriptor,
                                     std::uint64_t host_memory_bytes,

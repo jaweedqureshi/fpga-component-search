@@ -35,7 +35,11 @@ DEMO_WORKER_SOURCES := sim/query_api_worker.cpp sim/host_dma_sim.cpp \
 DEMO_WORKER_HEADERS := sim/host_dma_sim.hpp sim/dma_contract.h \
 	sim/record_types.hpp sim/record_codec.hpp sim/data_loader.hpp \
 	sim/golden_model.hpp
-BENCH_CATALOG := data/catalog_50k.json
+CATALOG_SIZE ?= 50000
+BENCH_CATALOG ?= data/catalog_$(if $(filter 50000,$(CATALOG_SIZE)),50k,$(CATALOG_SIZE)).json
+COALESCE_BATCH_CAP ?= 8
+COALESCE_WINDOW_MS ?= 3
+SEARCH_QUEUE_CAP ?= 256
 CXX ?= c++
 
 .PHONY: all build build-multi8 build-multi16 build-dma8 build-dma16 lint \
@@ -44,13 +48,14 @@ CXX ?= c++
 	test-multi16 test-multi test-dma-sim test-scale test-scale-10k test-scale-100k \
 	test-multi-scale test-multi-10k test-multi-50k build-demo-api \
 	run-demo-api run-demo-api-local test-demo-api generate-bench-data \
-	run-bench-suite run-bench-suite-local clean
+	run-bench-suite run-bench-suite-local run-batch-bench \
+	run-batch-bench-local clean
 
 all: test
 
 build: $(TARGET)
 
-$(TARGET): $(RTL) $(SIM_SOURCES) $(SIM_HEADERS)
+$(TARGET): Makefile $(RTL) $(SIM_SOURCES) $(SIM_HEADERS)
 	mkdir -p build
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17" --Mdir build/obj_dir \
@@ -61,22 +66,22 @@ test-single: build
 
 build-multi8: $(MULTI8_TARGET)
 
-$(MULTI8_TARGET): $(MULTI_RTL) $(MULTI_SIM_SOURCES) $(MULTI_HEADERS)
+$(MULTI8_TARGET): Makefile $(MULTI_RTL) $(MULTI_SIM_SOURCES) $(MULTI_HEADERS)
 	mkdir -p build/obj_dir/multi8
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=8" \
 		--Mdir build/obj_dir/multi8 --top-module multi_lane_engine \
-		-GNUM_LANES=8 -GMEM_DEPTH=50000 \
+		-GNUM_LANES=8 -GMEM_DEPTH=100000 \
 		$(abspath $(MULTI_RTL) $(MULTI_SIM_SOURCES))
 
 build-multi16: $(MULTI16_TARGET)
 
-$(MULTI16_TARGET): $(MULTI_RTL) $(MULTI_SIM_SOURCES) $(MULTI_HEADERS)
+$(MULTI16_TARGET): Makefile $(MULTI_RTL) $(MULTI_SIM_SOURCES) $(MULTI_HEADERS)
 	mkdir -p build/obj_dir/multi16
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=16" \
 		--Mdir build/obj_dir/multi16 --top-module multi_lane_engine \
-		-GNUM_LANES=16 -GMEM_DEPTH=50000 \
+		-GNUM_LANES=16 -GMEM_DEPTH=100000 \
 		$(abspath $(MULTI_RTL) $(MULTI_SIM_SOURCES))
 
 lint:
@@ -124,47 +129,47 @@ test-multi: test-multi8 test-multi16
 
 build-dma8: $(DMA8_TARGET)
 
-$(DMA8_TARGET): $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
+$(DMA8_TARGET): Makefile $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
 	mkdir -p build/obj_dir/dma8
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=8" \
 		--Mdir build/obj_dir/dma8 --top-module multi_lane_engine \
-		-GNUM_LANES=8 -GMEM_DEPTH=50000 \
+		-GNUM_LANES=8 -GMEM_DEPTH=100000 \
 		$(abspath $(MULTI_RTL) $(DMA_SOURCES))
 
 build-dma16: $(DMA16_TARGET)
 
-$(DMA16_TARGET): $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
+$(DMA16_TARGET): Makefile $(MULTI_RTL) $(DMA_SOURCES) $(DMA_HEADERS)
 	mkdir -p build/obj_dir/dma16
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=16" \
 		--Mdir build/obj_dir/dma16 --top-module multi_lane_engine \
-		-GNUM_LANES=16 -GMEM_DEPTH=50000 \
+		-GNUM_LANES=16 -GMEM_DEPTH=100000 \
 		$(abspath $(MULTI_RTL) $(DMA_SOURCES))
 
 test-dma-sim: $(DMA8_TARGET) $(DMA16_TARGET)
 	./$(DMA8_TARGET) $(DMA_ARGS)
 	./$(DMA16_TARGET) $(DMA_ARGS)
 
-$(DEMO_SERVER_TARGET): $(DEMO_SERVER_SOURCES) $(DEMO_SERVER_HEADERS)
+$(DEMO_SERVER_TARGET): Makefile $(DEMO_SERVER_SOURCES) $(DEMO_SERVER_HEADERS)
 	mkdir -p build/obj_dir
-	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic \
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -pthread \
 		$(abspath $(DEMO_SERVER_SOURCES)) -o $(DEMO_SERVER_TARGET)
 
-$(DEMO8_TARGET): $(MULTI_RTL) $(DEMO_WORKER_SOURCES) $(DEMO_WORKER_HEADERS)
+$(DEMO8_TARGET): Makefile $(MULTI_RTL) $(DEMO_WORKER_SOURCES) $(DEMO_WORKER_HEADERS)
 	mkdir -p build/obj_dir/demo8
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=8" \
 		--Mdir build/obj_dir/demo8 --top-module multi_lane_engine \
-		-GNUM_LANES=8 -GMEM_DEPTH=50000 \
+		-GNUM_LANES=8 -GMEM_DEPTH=100000 \
 		$(abspath $(MULTI_RTL) $(DEMO_WORKER_SOURCES))
 
-$(DEMO16_TARGET): $(MULTI_RTL) $(DEMO_WORKER_SOURCES) $(DEMO_WORKER_HEADERS)
+$(DEMO16_TARGET): Makefile $(MULTI_RTL) $(DEMO_WORKER_SOURCES) $(DEMO_WORKER_HEADERS)
 	mkdir -p build/obj_dir/demo16
 	$(VERILATOR) --cc --exe --build --x-assign fast --x-initial unique -Wall \
 		-Wno-DECLFILENAME -O3 -CFLAGS "-std=c++17 -DMULTI_LANES=16" \
 		--Mdir build/obj_dir/demo16 --top-module multi_lane_engine \
-		-GNUM_LANES=16 -GMEM_DEPTH=50000 \
+		-GNUM_LANES=16 -GMEM_DEPTH=100000 \
 		$(abspath $(MULTI_RTL) $(DEMO_WORKER_SOURCES))
 
 build-demo-api: $(DEMO_SERVER_TARGET) $(DEMO8_TARGET) $(DEMO16_TARGET)
@@ -175,13 +180,19 @@ run-demo-api:
 run-demo-api-local: build-demo-api
 	./$(DEMO_SERVER_TARGET) --port 8080 \
 		--worker8 $(abspath $(DEMO8_TARGET)) \
-		--worker16 $(abspath $(DEMO16_TARGET))
+		--worker16 $(abspath $(DEMO16_TARGET)) \
+		--coalesce-batch-cap $(COALESCE_BATCH_CAP) \
+		--coalesce-window-ms $(COALESCE_WINDOW_MS) \
+		--search-queue-cap $(SEARCH_QUEUE_CAP)
 
 test-demo-api: build-demo-api
 	@set -eu; \
 	./$(DEMO_SERVER_TARGET) --port 18080 \
 		--worker8 $(abspath $(DEMO8_TARGET)) \
-		--worker16 $(abspath $(DEMO16_TARGET)) & \
+		--worker16 $(abspath $(DEMO16_TARGET)) \
+		--coalesce-batch-cap $(COALESCE_BATCH_CAP) \
+		--coalesce-window-ms $(COALESCE_WINDOW_MS) \
+		--search-queue-cap $(SEARCH_QUEUE_CAP) & \
 	server_pid=$$!; \
 	trap 'kill -TERM "$$server_pid" 2>/dev/null || true; wait "$$server_pid" 2>/dev/null || true' EXIT INT TERM; \
 	python3 scripts/demo_api_smoke.py http://127.0.0.1:18080; \
@@ -191,7 +202,7 @@ test-demo-api: build-demo-api
 
 generate-bench-data:
 	python3 scripts/generate_bench_catalog.py \
-		--count 50000 --output $(BENCH_CATALOG)
+		--count $(CATALOG_SIZE) --output $(BENCH_CATALOG)
 
 run-bench-suite:
 	docker compose run --rm sim make run-bench-suite-local
@@ -200,10 +211,38 @@ run-bench-suite-local: generate-bench-data build-demo-api
 	@set -eu; \
 	./$(DEMO_SERVER_TARGET) --port 18081 \
 		--worker8 $(abspath $(DEMO8_TARGET)) \
-		--worker16 $(abspath $(DEMO16_TARGET)) & \
+		--worker16 $(abspath $(DEMO16_TARGET)) \
+		--coalesce-batch-cap $(COALESCE_BATCH_CAP) \
+		--coalesce-window-ms $(COALESCE_WINDOW_MS) \
+		--search-queue-cap $(SEARCH_QUEUE_CAP) & \
 	server_pid=$$!; \
 	trap 'kill -TERM "$$server_pid" 2>/dev/null || true; wait "$$server_pid" 2>/dev/null || true' EXIT INT TERM; \
-	python3 sim/run_benchmark_suite.py; \
+	python3 sim/run_benchmark_suite.py \
+		--catalog $(BENCH_CATALOG) --expected-records $(CATALOG_SIZE); \
+	kill -TERM "$$server_pid"; \
+	wait "$$server_pid"; \
+	trap - EXIT INT TERM
+
+run-batch-bench:
+	docker compose run --rm sim make run-batch-bench-local \
+		CATALOG_SIZE=100000 COALESCE_BATCH_CAP=8 COALESCE_WINDOW_MS=5
+
+run-batch-bench-local: generate-bench-data build-demo-api
+	@set -eu; \
+	./$(DEMO_SERVER_TARGET) --port 18082 \
+		--worker8 $(abspath $(DEMO8_TARGET)) \
+		--worker16 $(abspath $(DEMO16_TARGET)) \
+		--coalesce-batch-cap $(COALESCE_BATCH_CAP) \
+		--coalesce-window-ms $(COALESCE_WINDOW_MS) \
+		--search-queue-cap $(SEARCH_QUEUE_CAP) & \
+	server_pid=$$!; \
+	trap 'kill -TERM "$$server_pid" 2>/dev/null || true; wait "$$server_pid" 2>/dev/null || true' EXIT INT TERM; \
+	python3 sim/run_benchmark_suite.py \
+		--base-url http://127.0.0.1:18082 \
+		--catalog $(BENCH_CATALOG) --expected-records $(CATALOG_SIZE) \
+		--concurrency 16 \
+		--report-csv reports/query_execution_100k_concurrent.csv \
+		--report-summary reports/query_execution_100k_concurrent_summary.md; \
 	kill -TERM "$$server_pid"; \
 	wait "$$server_pid"; \
 	trap - EXIT INT TERM

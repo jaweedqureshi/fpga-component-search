@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +20,10 @@ CSV_COLUMNS = [
     "query_type",
     "raw_request_json",
     "lanes",
+    "coalesced_batch_size",
+    "coalesced_unique_queries",
+    "scan_reused",
+    "queue_wait_ms",
     "system_state_before",
     "translator_selected_approach",
     "selection_reason",
@@ -105,10 +110,12 @@ def write_summary(path, rows, dataset_count, query_count):
     by_lane = defaultdict(list)
     by_type = Counter()
     by_approach = Counter()
+    scan_reuses = 0
     for row in rows:
         by_lane[int(row["lanes"])].append(row)
         by_type[row["query_type"]] += 1
         by_approach[row["translator_selected_approach"]] += 1
+        scan_reuses += str(row["scan_reused"]).lower() == "true"
 
     lines = [
         "# Client Query Benchmark Summary",
@@ -119,6 +126,7 @@ def write_summary(path, rows, dataset_count, query_count):
         f"- Query executions: {len(rows)} ({len(rows) // 2} per lane configuration)",
         f"- Golden-model parity: {len(successful)}/{len(rows)} "
         f"({(100.0 * len(successful) / len(rows)) if rows else 0:.1f}%)",
+        f"- Reused identical-predicate scans: {scan_reuses}",
         "",
         "## Execution totals",
         "",
@@ -133,6 +141,21 @@ def write_summary(path, rows, dataset_count, query_count):
             f"{sum(int(row['dma_cycles'] or 0) for row in lane_rows)} | "
             f"{sum(int(row['total_cycles'] or 0) for row in lane_rows)} | "
             f"{statistics.mean(float(row['wall_time_ms'] or 0) for row in lane_rows):.2f} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Coalescing",
+            "",
+            "| Lanes | Mean coalesced batch size | Mean queue wait (ms) |",
+            "| ---: | ---: | ---: |",
+        ]
+    )
+    for lanes, lane_rows in sorted(by_lane.items()):
+        lines.append(
+            f"| {lanes} | "
+            f"{statistics.mean(int(row['coalesced_batch_size'] or 1) for row in lane_rows):.2f} | "
+            f"{statistics.mean(float(row['queue_wait_ms'] or 0) for row in lane_rows):.3f} |"
         )
 
     lines.extend(["", "## Query coverage", ""])
@@ -156,6 +179,10 @@ def write_summary(path, rows, dataset_count, query_count):
             "C++ golden-model hit-set parity with zero mismatches. `DMA cycles` "
             "uses the simulator's reported DMA transfer cycles; `Total wall "
             "cycles` uses the reported end-to-end wall-cycle counter.",
+            "The coalescer shares one catalog load per batch and reuses scans "
+            "for identical query predicates; distinct predicates retain separate "
+            "hardware scans. Per-request cycle telemetry can therefore refer to "
+            "work shared with another request.",
             "",
         ]
     )
@@ -192,110 +219,136 @@ def run(args):
     if not queries:
         raise RuntimeError("query suite must contain at least one query")
 
-    rows = []
-    failures = 0
-    total = len(queries) * len(args.lanes)
+    tasks = []
     for entry in queries:
         for lanes in args.lanes:
             request_body = dict(entry["request"])
             request_body["lanes"] = lanes
+            if args.concurrency > 1:
+                request_body.setdefault("include_matches", False)
             raw_request = json.dumps(
                 request_body, separators=(",", ":"), sort_keys=True
             )
-            started = time.perf_counter()
-            try:
-                result = request_json(base_url, "/v1/search", request_body)
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                telemetry = result["telemetry"]
-                matches = result["matches"]
-                approach = result["selected_approach"]
-                scan_records = int(telemetry["scan_records"])
-                hit_count = len(matches)
-                parity = (
-                    result.get("golden_model_match") is True
-                    and int(result.get("hit_set_mismatches", -1)) == 0
-                )
-                if not parity:
-                    failures += 1
-                if approach == "C" and scan_records == 0:
-                    state_after = "COMPLETED_EMPTY_SLICE"
-                elif hit_count == 0:
-                    state_after = "COMPLETED_ZERO_HITS"
-                else:
-                    state_after = "COMPLETED_OK"
-                rows.append(
-                    {
-                        "query_id": entry["query_id"],
-                        "query_type": entry["query_type"],
-                        "raw_request_json": raw_request,
-                        "lanes": lanes,
-                        "system_state_before": "CATALOG_LOADED",
-                        "translator_selected_approach": approach,
-                        "selection_reason": result["selection_reason"],
-                        "slice_range_or_batch_plan": category_plan(
-                            request_body, categories, dataset_count, approach
-                        ),
-                        "records_scanned": scan_records,
-                        "compute_cycles": telemetry["compute_cycles"],
-                        "dma_cycles": telemetry["dma_transfer_cycles"],
-                        "total_cycles": telemetry["wall_cycles"],
-                        "wall_time_ms": f"{elapsed_ms:.3f}",
-                        "system_state_after": state_after,
-                        "hit_count": hit_count,
-                        "sample_matched_skus_mpns": json.dumps(
-                            sample_hits(matches), separators=(",", ":")
-                        ),
-                        "golden_parity_status": "PASS" if parity else "FAIL",
-                        "output_summary": (
-                            f"{hit_count} hits; indices="
-                            + json.dumps(
-                                result["matching_indices"][:5],
-                                separators=(",", ":"),
-                            )
-                        ),
-                    }
-                )
-                print(
-                    f"[{'PASS' if parity else 'FAIL'}] "
-                    f"{entry['query_id']} lanes={lanes} approach={approach} "
-                    f"hits={hit_count} cycles={telemetry['wall_cycles']} "
-                    f"wall_ms={elapsed_ms:.2f}"
-                )
-            except (ApiError, KeyError, TypeError, ValueError) as error:
-                failures += 1
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                rows.append(
-                    {
-                        "query_id": entry["query_id"],
-                        "query_type": entry["query_type"],
-                        "raw_request_json": raw_request,
-                        "lanes": lanes,
-                        "system_state_before": "CATALOG_LOADED",
-                        "translator_selected_approach": "",
-                        "selection_reason": "",
-                        "slice_range_or_batch_plan": "",
-                        "records_scanned": "",
-                        "compute_cycles": "",
-                        "dma_cycles": "",
-                        "total_cycles": "",
-                        "wall_time_ms": f"{elapsed_ms:.3f}",
-                        "system_state_after": "FAILED",
-                        "hit_count": "",
-                        "sample_matched_skus_mpns": "[]",
-                        "golden_parity_status": "FAIL",
-                        "output_summary": (
-                            f"API execution failed (HTTP {error.status}): {error}"
-                            if isinstance(error, ApiError)
-                            else f"API execution failed: {error}"
-                        ),
-                    }
-                )
-                print(
-                    f"[FAIL] {entry['query_id']} lanes={lanes}: {error}",
-                    file=sys.stderr,
-                )
-            completed = len(rows)
-            print(f"Progress: {completed}/{total}", flush=True)
+            tasks.append((entry, lanes, request_body, raw_request))
+
+    def execute(task):
+        entry, lanes, request_body, raw_request = task
+        started = time.perf_counter()
+        try:
+            result = request_json(base_url, "/v1/search", request_body)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            telemetry = result["telemetry"]
+            matches = result.get("matches", [])
+            approach = result["selected_approach"]
+            scan_records = int(
+                telemetry.get("records_scanned", telemetry["scan_records"])
+            )
+            hit_count = int(telemetry["hit_count"])
+            parity = (
+                result.get("golden_model_match") is True
+                and int(result.get("hit_set_mismatches", -1)) == 0
+            )
+            if approach == "C" and scan_records == 0:
+                state_after = "COMPLETED_EMPTY_SLICE"
+            elif hit_count == 0:
+                state_after = "COMPLETED_ZERO_HITS"
+            else:
+                state_after = "COMPLETED_OK"
+            row = {
+                "query_id": entry["query_id"],
+                "query_type": entry["query_type"],
+                "raw_request_json": raw_request,
+                "lanes": lanes,
+                "coalesced_batch_size": telemetry["coalesced_batch_size"],
+                "coalesced_unique_queries": telemetry[
+                    "coalesced_unique_queries"
+                ],
+                "scan_reused": telemetry["scan_reused"],
+                "queue_wait_ms": f"{telemetry['queue_wait_ms']:.3f}",
+                "system_state_before": "CATALOG_LOADED",
+                "translator_selected_approach": approach,
+                "selection_reason": result["selection_reason"],
+                "slice_range_or_batch_plan": category_plan(
+                    request_body, categories, dataset_count, approach
+                ),
+                "records_scanned": scan_records,
+                "compute_cycles": telemetry["compute_cycles"],
+                "dma_cycles": telemetry["dma_transfer_cycles"],
+                "total_cycles": telemetry["wall_cycles"],
+                "wall_time_ms": f"{elapsed_ms:.3f}",
+                "system_state_after": state_after,
+                "hit_count": hit_count,
+                "sample_matched_skus_mpns": json.dumps(
+                    sample_hits(matches), separators=(",", ":")
+                ),
+                "golden_parity_status": "PASS" if parity else "FAIL",
+                "output_summary": (
+                    f"{hit_count} hits; sample indices="
+                    + json.dumps(
+                        result.get("matching_indices", [])[:5],
+                        separators=(",", ":"),
+                    )
+                ),
+            }
+            return row, parity, (
+                f"[{'PASS' if parity else 'FAIL'}] "
+                f"{entry['query_id']} lanes={lanes} "
+                f"approach={approach} hits={hit_count} "
+                f"batch={telemetry['coalesced_batch_size']} "
+                f"queue_ms={telemetry['queue_wait_ms']:.2f} "
+                f"wall_ms={elapsed_ms:.2f}"
+            )
+        except (
+            ApiError,
+            KeyError,
+            TypeError,
+            ValueError,
+            OSError,
+            TimeoutError,
+        ) as error:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            message = (
+                f"API execution failed (HTTP {error.status}): {error}"
+                if isinstance(error, ApiError)
+                else f"API execution failed: {error}"
+            )
+            row = {
+                "query_id": entry["query_id"],
+                "query_type": entry["query_type"],
+                "raw_request_json": raw_request,
+                "lanes": lanes,
+                "coalesced_batch_size": "",
+                "coalesced_unique_queries": "",
+                "scan_reused": "",
+                "queue_wait_ms": "",
+                "system_state_before": "CATALOG_LOADED",
+                "translator_selected_approach": "",
+                "selection_reason": "",
+                "slice_range_or_batch_plan": "",
+                "records_scanned": "",
+                "compute_cycles": "",
+                "dma_cycles": "",
+                "total_cycles": "",
+                "wall_time_ms": f"{elapsed_ms:.3f}",
+                "system_state_after": "FAILED",
+                "hit_count": "",
+                "sample_matched_skus_mpns": "[]",
+                "golden_parity_status": "FAIL",
+                "output_summary": message,
+            }
+            return row, False, f"[FAIL] {entry['query_id']} lanes={lanes}: {message}"
+
+    rows = []
+    failures = 0
+    total = len(tasks)
+    with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+        futures = [executor.submit(execute, task) for task in tasks]
+        for future in as_completed(futures):
+            row, passed, message = future.result()
+            rows.append(row)
+            failures += not passed
+            print(message, file=sys.stderr if not passed else sys.stdout)
+            print(f"Progress: {len(rows)}/{total}", flush=True)
 
     report_csv = ROOT / args.report_csv
     report_summary = ROOT / args.report_summary
@@ -321,6 +374,7 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:18081")
     parser.add_argument("--catalog", default="data/catalog_50k.json")
     parser.add_argument("--expected-records", type=int, default=50000)
+    parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument(
         "--query-suite", default="data/client_queries.json"
     )
@@ -334,6 +388,8 @@ def main():
     args = parser.parse_args()
     if any(lanes not in (8, 16) for lanes in args.lanes):
         parser.error("--lanes values must be 8 or 16")
+    if args.concurrency < 1 or args.concurrency > 256:
+        parser.error("--concurrency must be between 1 and 256")
     try:
         run(args)
     except Exception as error:

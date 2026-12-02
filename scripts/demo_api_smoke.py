@@ -7,6 +7,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 
 def request(base_url, path, body=None):
@@ -41,6 +42,38 @@ def check_search(base_url, body, approach, expected_count=None):
     if expected_count is not None:
         assert len(result["matches"]) == expected_count, result
     return result
+
+
+def test_coalesced_searches(base_url):
+    request_body = {
+        "category_id": 42,
+        "lanes": 8,
+        "include_matches": False,
+    }
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        responses = list(
+            executor.map(
+                lambda _: request(base_url, "/v1/search", request_body),
+                range(12),
+            )
+        )
+    assert len({response["query_id"] for response in responses}) == 12
+    assert all(response["golden_model_match"] for response in responses)
+    assert all(response["matches_included"] is False for response in responses)
+    assert all(response["matches"] == [] for response in responses)
+    assert all(response["telemetry"]["hit_count"] == 2 for response in responses)
+    assert max(
+        response["telemetry"]["coalesced_batch_size"]
+        for response in responses
+    ) > 1, responses
+    assert any(
+        response["telemetry"]["coalesced_identical_query"]
+        for response in responses
+    ), responses
+    assert any(
+        response["telemetry"]["scan_reused"] for response in responses
+    ), responses
+    print("PASS concurrent searches: single-query responses coalesced and deduplicated")
 
 
 def main():
@@ -105,6 +138,16 @@ def main():
         assert "selected automatically" in str(error), error
     else:
         raise AssertionError("manual approach selection was not rejected")
+    try:
+        request(
+            base_url,
+            "/v1/search",
+            {"queries": [{"category_id": 1001}], "lanes": 8},
+        )
+    except RuntimeError as error:
+        assert "one query per request" in str(error), error
+    else:
+        raise AssertionError("multiple-query request body was not rejected")
     print("PASS automatic selection: manual approach input is rejected")
 
     generated = request(
@@ -172,6 +215,7 @@ def main():
             "JSON001",
             "JSON002",
         ]
+        test_coalesced_searches(base_url)
         partial_sku = check_search(
             base_url,
             {"sku_prefix": "A1B2C3", "lanes": 16},

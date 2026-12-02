@@ -60,7 +60,7 @@ phase1::PackedRecord unpack_hex_record(const std::string& encoded) {
 std::vector<phase1::Record> decode_records(const Json& rows) {
     if (!rows.is_array() || rows.empty() ||
         rows.size() > phase1::dma::kEngineMemoryDepth) {
-        throw std::runtime_error("worker requires 1 to 50000 records");
+        throw std::runtime_error("worker requires 1 to 100000 records");
     }
     std::vector<phase1::Record> records;
     records.reserve(rows.size());
@@ -153,61 +153,85 @@ const char* status_name(phase1::dma::CompletionStatus status) {
 
 Json run(const Json& request) {
     const auto records = decode_records(request.at("records"));
-    const auto query = decode_query(request.at("query"));
     const auto lane_count = request.at("lanes").get<std::size_t>();
     if (lane_count != kLaneCount) {
         throw std::runtime_error("worker lane count does not match request");
     }
 
     phase1::dma::DmaConfig config;
-    config.batch_size = request.at("batch_size").get<std::uint32_t>();
+    config.batch_size = request.at("load_batch_size").get<std::uint32_t>();
     config.latency_cycles = request.at("dma_latency").get<std::uint32_t>();
     config.hit_fifo_capacity =
         request.at("hit_fifo_capacity").get<std::size_t>();
 
+    std::vector<phase1::dma::QueryParameters> parameters;
+    std::vector<bool> include_matches;
+    const auto& queries = request.at("queries");
+    if (!queries.is_array() || queries.empty()) {
+        throw std::runtime_error("worker requires at least one query");
+    }
+    parameters.reserve(queries.size());
+    include_matches.reserve(queries.size());
+    for (const auto& entry : queries) {
+        const auto query = decode_query(entry.at("query"));
+        parameters.push_back(
+            {query,
+             static_cast<phase1::dma::SearchMode>(
+                 entry.at("mode").get<std::uint8_t>()),
+             entry.at("batch_size").get<std::uint32_t>()});
+        include_matches.push_back(entry.at("include_matches").get<bool>());
+    }
+
     VerilatedContext context;
     Vmulti_lane_engine dut{&context};
     phase1::dma::HostDmaSimulator simulator(dut, lane_count, config);
-    const auto result = simulator.search(
-        records,
-        phase1::dma::QueryParameters{
-            query,
-            static_cast<phase1::dma::SearchMode>(
-                request.at("mode").get<std::uint8_t>()),
-            config.batch_size});
+    const auto results = simulator.search_batch(records, parameters);
 
-    Json hits = Json::array();
-    for (const auto& hit : result.completion.hits) {
-        hits.push_back({{"index", hit.global_record_index},
-                        {"lane", hit.lane},
-                        {"batch_index", hit.batch_index}});
+    Json encoded_results = Json::array();
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto& result = results[i];
+        const auto& completion = result.completion;
+        const bool golden_match =
+            completion.error.empty() &&
+            (completion.status == phase1::dma::CompletionStatus::Complete ||
+             completion.status ==
+                 phase1::dma::CompletionStatus::EmptySlice);
+        Json encoded{{"status", status_name(completion.status)},
+                     {"error", completion.error},
+                     {"golden_model_match", golden_match},
+                     {"hit_set_mismatches", golden_match ? 0 : 1},
+                     {"hit_count", completion.hits.size()},
+                     {"batches_completed", completion.batches_completed},
+                     {"active_cycles", completion.active_cycles},
+                     {"compute_cycles", completion.compute_cycles},
+                     {"dma_transfer_cycles",
+                      completion.dma_transfer_cycles},
+                     {"dma_stall_cycles", completion.dma_stall_cycles},
+                     {"wall_cycles", completion.wall_cycles},
+                     {"fifo_high_watermark",
+                      completion.fifo_high_watermark},
+                     {"record_load",
+                      {{"descriptors", result.record_load.descriptors},
+                       {"transfer_cycles",
+                        result.record_load.transfer_cycles},
+                       {"memory_load_cycles",
+                        result.record_load.memory_load_cycles},
+                       {"stall_cycles", result.record_load.stall_cycles},
+                       {"overlap_cycles",
+                        result.record_load.overlap_cycles},
+                       {"wall_cycles", result.record_load.wall_cycles}}}};
+        if (include_matches[i]) {
+            Json hits = Json::array();
+            for (const auto& hit : completion.hits) {
+                hits.push_back({{"index", hit.global_record_index},
+                                {"lane", hit.lane},
+                                {"batch_index", hit.batch_index}});
+            }
+            encoded["hits"] = std::move(hits);
+        }
+        encoded_results.push_back(std::move(encoded));
     }
-    const bool golden_match =
-        result.completion.error.empty() &&
-        (result.completion.status == phase1::dma::CompletionStatus::Complete ||
-         result.completion.status == phase1::dma::CompletionStatus::EmptySlice);
-    return {{"status", status_name(result.completion.status)},
-            {"error", result.completion.error},
-            {"golden_model_match", golden_match},
-            {"hit_set_mismatches", golden_match ? 0 : 1},
-            {"hits", std::move(hits)},
-            {"batches_completed", result.completion.batches_completed},
-            {"active_cycles", result.completion.active_cycles},
-            {"compute_cycles", result.completion.compute_cycles},
-            {"dma_transfer_cycles",
-             result.completion.dma_transfer_cycles},
-            {"dma_stall_cycles", result.completion.dma_stall_cycles},
-            {"wall_cycles", result.completion.wall_cycles},
-            {"fifo_high_watermark",
-             result.completion.fifo_high_watermark},
-            {"record_load",
-             {{"descriptors", result.record_load.descriptors},
-              {"transfer_cycles", result.record_load.transfer_cycles},
-              {"memory_load_cycles",
-               result.record_load.memory_load_cycles},
-              {"stall_cycles", result.record_load.stall_cycles},
-              {"overlap_cycles", result.record_load.overlap_cycles},
-              {"wall_cycles", result.record_load.wall_cycles}}}};
+    return {{"results", std::move(encoded_results)}};
 }
 
 }  // namespace

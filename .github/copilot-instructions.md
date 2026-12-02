@@ -99,7 +99,7 @@ multi-lane/DMA simulator, including RTL-evaluated masked SKU matching.
 - `scripts/demo_api_smoke.py`: HTTP load, automatic mode selection, hit-set,
   and clean-shutdown smoke test.
 - `scripts/generate_bench_catalog.py` and `data/client_queries.json`: seeded
-  50,000-record benchmark catalog generator and portable client query suite.
+  100,000-record benchmark catalog generator and portable client query suite.
 - `sim/run_benchmark_suite.py`: two-lane-count API benchmark and CSV/Markdown
   report exporter.
 - `sim/record_types.hpp`: shared record and query data types.
@@ -154,13 +154,19 @@ indexed categories, otherwise B when the selected batch is smaller than the
 dataset, and A for a dataset fitting in one batch. The API does not accept a
 caller-selected approach. Its CSV/JSON load paths are restricted to `data/`.
 `make generate-bench-data` creates the ignored deterministic 50,000-record
-catalog; `make run-bench-suite` runs the portable 42-query suite at 8 and 16
-lanes and writes ignored CSV/Markdown reports under `reports/`. The synthetic
-catalog generator supports up to 100,000 records, while the current simulated
-engine remains limited to 50,000. SKU and MPN searches use pattern/mask
-registers in the comparator; zero masks are wildcards. The HTTP translator
-compiles `sku_prefix` into SKU pattern/mask bits. Inverted numeric price bounds
-remain empty results in both RTL and the golden model.
+catalog; set `CATALOG_SIZE=100000` for a 100,000-record catalog. The demo
+workers are elaborated with `MEM_DEPTH=100000`; regression and Yosys defaults
+remain independent. `make run-bench-suite` runs the portable 42-query suite
+serially at 8 and 16 lanes; `make run-batch-bench` runs it concurrently against
+100,000 records and writes ignored CSV/Markdown reports under `reports/`.
+`POST /v1/search` remains one query per request. A bounded server queue
+coalesces concurrent requests, loads the catalog once per worker batch, and
+deduplicates identical queued predicates; distinct predicates require separate
+hardware scans. Responses report batch size and queue wait, and support
+`include_matches: false` for large result sets. SKU and MPN searches use
+pattern/mask registers in the comparator; zero masks are wildcards. The HTTP
+translator compiles `sku_prefix` into SKU pattern/mask bits. Inverted numeric
+price bounds remain empty results in both RTL and the golden model.
 `make build` builds the single-lane testbench; `make build-multi8` and
 `make build-multi16` build the multi-lane variants. `make clean` removes
 `build/obj_dir`. Rebuild the image with `--build` whenever Dockerfile or

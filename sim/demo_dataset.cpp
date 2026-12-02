@@ -17,7 +17,7 @@ namespace phase1::demo {
 namespace {
 
 using Json = nlohmann::json;
-constexpr std::size_t kMaxRecords = 50000;
+constexpr std::size_t kMaxRecords = 100000;
 
 std::string required_string(const Json& value, const char* field) {
     if (!value.contains(field) || !value.at(field).is_string()) {
@@ -215,7 +215,7 @@ void DemoDataset::load_file(const std::string& path) {
     }
     if (!rows->is_array() || rows->empty() || rows->size() > kMaxRecords) {
         throw std::runtime_error(
-            "dataset JSON must contain 1 to 50000 record objects");
+            "dataset JSON must contain 1 to 100000 record objects");
     }
 
     std::vector<phase1::Record> records;
@@ -229,7 +229,7 @@ void DemoDataset::load_file(const std::string& path) {
 void DemoDataset::generate(std::size_t count,
                            const std::string& seed_csv_path) {
     if (count == 0 || count > kMaxRecords) {
-        throw std::runtime_error("generated record count must be 1 to 50000");
+        throw std::runtime_error("generated record count must be 1 to 100000");
     }
     const auto seeds = phase1::load_records_csv(seed_csv_path);
     set_records(phase1::generate_synthetic_records(count, seeds));
@@ -239,7 +239,7 @@ void DemoDataset::set_records(
     std::vector<phase1::Record> records,
     const std::vector<std::uint16_t>& declared_categories) {
     if (records.empty() || records.size() > kMaxRecords) {
-        throw std::runtime_error("dataset must contain 1 to 50000 records");
+        throw std::runtime_error("dataset must contain 1 to 100000 records");
     }
     std::set<std::string> ids;
     for (const auto& record : records) {

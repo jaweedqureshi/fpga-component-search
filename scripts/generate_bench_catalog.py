@@ -104,7 +104,7 @@ def main():
         "--count",
         type=int,
         default=50000,
-        help="number of records (1-100000; API/RTL searches support up to 50000)",
+        help="number of records (1-100000; the demo engine supports up to 100000)",
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

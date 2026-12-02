@@ -180,8 +180,18 @@ zero mask is a wildcard.
 Search responses include matching indices and record fields, the selected
 approach and reason, `golden_model_match`, mismatch count, and compute/DMA
 cycle telemetry. Each request is checked against the C++ golden model before
-results are returned. Run the end-to-end load, category-search, sweep-search,
-unknown-category, generated-catalog, and clean-shutdown smoke test with:
+results are returned. Each `POST /v1/search` accepts exactly one query and
+returns its result to that caller. Concurrent requests enter a bounded server
+queue; `--coalesce-batch-cap`, `--coalesce-window-ms`, and
+`--search-queue-cap` tune coalescing. A batch transfers the catalog once, and
+identical queued predicates share one engine scan. Distinct predicates still
+require separate comparator scans. Responses report `coalesced_batch_size`,
+`queue_wait_ms`, lane/cycle telemetry, and `matches_included`. Set
+`include_matches: false` to return counts and telemetry without large hit
+arrays. Dataset loading reports record/category counts and elapsed time.
+
+Run the end-to-end load, category-search, sweep-search, concurrent duplicate
+search, unknown-category, generated-catalog, and clean-shutdown smoke test with:
 
 ```sh
 docker compose run --rm sim make test-demo-api
@@ -199,10 +209,22 @@ make run-bench-suite
 
 `run-bench-suite` runs inside the existing `sim` container, starts a temporary
 local API instance, loads `data/catalog_50k.json`, and executes every request
-in `data/client_queries.json` with 8 and 16 lanes. The generator also accepts
-`--count` values through 100,000, but the current simulator/API memory depth
-supports searches of at most 50,000 records. The generated catalog and reports
-are ignored build outputs so they do not add large data files to Git.
+in `data/client_queries.json` with 8 and 16 lanes. The demo lane workers and
+dataset index support catalogs through 100,000 records. Override
+`CATALOG_SIZE` to generate another supported size; for example:
+
+```sh
+make generate-bench-data CATALOG_SIZE=100000
+make run-batch-bench
+```
+
+`run-batch-bench` runs the 100,000-record suite with 16 concurrent clients
+across both lane counts, omits large hit arrays, checks every request's
+golden-model parity, and writes
+`reports/query_execution_100k_concurrent.csv` and
+`reports/query_execution_100k_concurrent_summary.md`. The generator accepts
+`--count` values through 100,000. Catalogs and generated reports are ignored
+outputs so they do not add large data files to Git.
 
 The catalog has deterministic weighted category distributions, unique SKU and
 MPN identifiers, shared MPN families, two deterministic `DUAL-` MPN records,
@@ -218,9 +240,12 @@ The runner exports spreadsheet-ready rows to
 `reports/query_execution_summary.md`. Each CSV row includes the raw request,
 lane count, selected approach and reason, category slice or batch plan, scan
 count, compute/DMA/wall cycles, HTTP wall time, completion state, hit samples,
-and golden-model parity.
+golden-model parity, coalesced batch size, and queue wait. Use
+`--concurrency N` to send requests concurrently; for concurrency greater than
+one, hit arrays are omitted by default while the worker still verifies the
+complete hit set against the golden model.
 
-Latest benchmark verification: **PASS**, all 84 query executions (42 templates
+Latest serial 50,000-record benchmark verification: **PASS**, all 84 query executions (42 templates
 on each lane count) had zero golden-model mismatches. Each partial SKU prefix
 returned 256 hardware-matched records, and both dual-hit queries returned
 exactly two on both lane counts. The 8-lane run reported 221,570 total wall
@@ -228,6 +253,12 @@ cycles and 54,562 DMA transfer cycles; the 16-lane run reported 124,663 total
 wall cycles and 41,070 DMA transfer cycles. Large category-only searches
 returned 12,000, 8,000, and 6,000 hits, and the declared empty category
 completed as an empty C slice.
+
+Latest concurrent 100,000-record benchmark: **PASS**, 84/84 requests had
+golden-model parity across 8 and 16 lanes. The average coalesced batch sizes
+were 6.33 (8 lanes) and 6.81 (16 lanes); average queue wait was 157.340 ms
+and 68.946 ms respectively. The generated report is
+`reports/query_execution_100k_concurrent_summary.md`.
 
 Run strict RTL lint on both comparator and multi-lane tops (including 8- and
 16-lane elaborations):

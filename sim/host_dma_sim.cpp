@@ -154,7 +154,7 @@ HostDmaSimulator::HostDmaSimulator(Vmulti_lane_engine& dut,
         config_.batch_size > kEngineMemoryDepth ||
         config_.hit_fifo_capacity < lane_count_) {
         throw std::invalid_argument(
-            "DMA config requires 8/16 lanes, batch_size in [1,50000], "
+            "DMA config requires 8/16 lanes, batch_size in [1,100000], "
             "and hit_fifo_capacity >= lane count");
     }
     reset_engine();
@@ -541,14 +541,26 @@ DmaCompletion HostDmaSimulator::execute_query(
 DmaSearchResult HostDmaSimulator::search(
     const std::vector<phase1::Record>& records,
     const QueryParameters& parameters) {
+    auto results = search_batch(records, {parameters});
+    return std::move(results.front());
+}
+
+std::vector<DmaSearchResult> HostDmaSimulator::search_batch(
+    const std::vector<phase1::Record>& records,
+    const std::vector<QueryParameters>& parameters) {
     if (records.empty() || records.size() > kEngineMemoryDepth) {
         throw std::invalid_argument(
-            "DMA simulator requires 1 to 50000 records");
+            "DMA simulator requires 1 to 100000 records");
     }
-    if (parameters.batch_size == 0 ||
-        parameters.batch_size > kEngineMemoryDepth) {
-        throw std::invalid_argument(
-            "search batch_size must be between 1 and 50000");
+    if (parameters.empty()) {
+        throw std::invalid_argument("DMA search batch must contain a query");
+    }
+    for (const auto& query : parameters) {
+        if (query.batch_size == 0 ||
+            query.batch_size > kEngineMemoryDepth) {
+            throw std::invalid_argument(
+                "search batch_size must be between 1 and 100000");
+        }
     }
 
     std::vector<std::uint32_t> order(records.size());
@@ -569,11 +581,17 @@ DmaSearchResult HostDmaSimulator::search(
              phase1::pack_record(records[global])});
     }
 
-    DmaSearchResult result;
-    result.record_load = load_records(stored_records);
-    result.completion =
-        execute_query(parameters, stored_records, records);
-    return result;
+    const auto record_load = load_records(stored_records);
+    std::vector<DmaSearchResult> results;
+    results.reserve(parameters.size());
+    for (const auto& query : parameters) {
+        DmaSearchResult result;
+        result.record_load = record_load;
+        result.completion =
+            execute_query(query, stored_records, records);
+        results.push_back(std::move(result));
+    }
+    return results;
 }
 
 SuiteMetrics HostDmaSimulator::run(
@@ -581,7 +599,7 @@ SuiteMetrics HostDmaSimulator::run(
     const std::vector<phase1::Query>& queries) {
     if (records.empty() || records.size() > kEngineMemoryDepth) {
         throw std::invalid_argument(
-            "DMA simulator requires 1 to 50000 records");
+            "DMA simulator requires 1 to 100000 records");
     }
     if (queries.empty()) {
         throw std::invalid_argument("DMA simulator requires at least one query");

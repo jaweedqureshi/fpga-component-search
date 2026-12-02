@@ -14,7 +14,7 @@ namespace phase1::dma {
 // full lane's hit vector per cycle and drain hits continuously. Dispatch is
 // backpressured between queries while completion entries are transferred.
 constexpr std::size_t kRecordBytes = 64;
-constexpr std::uint32_t kEngineMemoryDepth = 50000;
+constexpr std::uint32_t kEngineMemoryDepth = 100000;
 
 enum class SearchMode : std::uint8_t {
     FullSweep = 0,
