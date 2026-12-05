@@ -37,7 +37,10 @@ multi-lane/DMA simulator, including RTL-evaluated masked SKU matching.
   `MEM_DEPTH` defaults to 50,000. Records are interleaved across banks by
   global index, each bank reads one 512-bit record per cycle, and the bank's
   one-cycle read-valid feeds the comparator's two registered stages, retaining
-  the three-edge bank-to-result path.
+  the three-edge bank-to-result path. Index metadata follows those valid
+  stages; `done` waits until the output valid is consumed into `hit_count`.
+  The top has no ready/pipeline-enable input; hold query controls stable until
+  `done` and drain all valid lane results.
 - `rtl/record_bank.sv` uses synchronous enabled reads/writes; the memory and
   read-data register are not reset, preserving RAM inference. Its
   `ram_style="block"` attribute is only a synthesis hint. One bank-read cycle
@@ -54,15 +57,21 @@ multi-lane/DMA simulator, including RTL-evaluated masked SKU matching.
   category-disabled fallback slices.
 - Multi-lane hit indices are packed in lane order and checked against the
   golden model. `total_cycles` includes scan startup/drain reporting,
-  `active_cycles` counts issue cycles, and `hit_count` is per search.
+  `active_cycles` counts issue cycles, and `hit_count` is per search. A
+  nonempty scan reports `total_cycles = active_cycles + 4`; an empty scan
+  completes in one cycle. Batch counters include any final partial batch.
 - `sim/record_codec.*` maps the 64-byte packed record to those exact slices;
-  MPN is ASCII in the data files and is packed into the high end of the MPN
-  field. Hexadecimal masks are represented most-significant byte first in the
+  MPN is ASCII in the data files and copied in source order to byte offsets
+  48-61. With the little-endian byte packer, its first character occupies
+  bits `[391:384]`; verify this within-field order against any external host
+  packer. Hexadecimal masks are represented most-significant byte first in
   files and converted to the corresponding packed bit positions.
 - The testbench models both sequential stages: on each rising edge, the RTL
   transfers the previous stage-1 result to the output while capturing the
   current input comparison in stage 1. Check valid and match every cycle,
-  including query boundaries, inserted bubbles, and final drain.
+  including query boundaries, inserted bubbles, unaligned slices, partial
+  final batches, and final drain. Completion must follow the last hit-count
+  update.
 - The testbench drives the Phase 2 ports directly and checks every valid and
   invalid cycle across query boundaries, inserted bubbles, and final drain.
   Approach B micro-batch exclusions are represented by `in_valid=0`; they do
@@ -218,16 +227,16 @@ volumes.
   verification clearly instead of claiming it passed.
 
 The data-driven simulation was verified with
-`docker compose run --rm sim`: 29 records and 36 queries passed across
-1,081 clock cycles with zero RTL/golden-model mismatches.
+`docker compose run --rm sim`: 29 records and 38 queries passed across
+1,141 clock cycles with zero RTL/golden-model mismatches.
 The default `make test` now also runs the host-DMA simulator at 8 and 16 lanes;
 both passed all three modes with zero hit-set mismatches, including its
 directed empty-slice and invalid-descriptor checks. `make test-dma-sim` passed
 with generated 10,000- and 50,000-record datasets. At 50,000 records, each
 configuration uploaded 196 descriptors with 49,752 transfer/load overlap
-cycles. Per-query DMA simulation at 8 lanes reported 266,322 wall cycles for
-A/B and 181,416 for C; at 16 lanes it reported 142,073 for A/B and 99,625 for
-C, with zero mismatches.
+cycles. The latest 50,000-record DMA simulation reported 303,897 wall cycles
+for A/B and 218,985 for C at 8 lanes; at 16 lanes it reported 167,148 for A/B
+and 124,694 for C, with zero mismatches.
 The HTTP smoke test passed CSV and JSON dataset load and deterministic
 generation, category and unscoped searches on both lane counts,
 unknown-category fallback, golden-model parity, and clean server shutdown.
@@ -238,17 +247,17 @@ configurations with zero warnings. The isolated Yosys 0.33 container parsed
 the RTL and reported one `$mem_v2` per lane in the generic flow. An iCE40
 architecture mapping is also available, but no specific device fit or timing
 result is available.
-The generic hierarchy reports 1,390 cells for 8 lanes and 2,686 for 16 lanes.
+The generic hierarchy reports 1,401 cells for 8 lanes and 2,705 for 16 lanes.
 Yosys 0.33 needs deferred `read_verilog` plus `chparam` before `hierarchy`;
 the direct `hierarchy -chparam` sequence asserts in that packaged version.
 The `synth_ice40` report at 50,000 records maps to 6,656 `SB_RAM40_4K` blocks
-for either lane count; LUT4 counts are 48,348 (8 lanes) and 97,129 (16 lanes).
+for either lane count; LUT4 counts are 48,485 (8 lanes) and 98,391 (16 lanes).
 This exceeds a single iCE40 device's BRAM capacity. Non-fatal warnings cover
 lane-local arrays lowered to registers and an ABC combinational-network note;
 the synthesis check reports no structural problems.
 Single-lane scale verification passed at 10,000 records / 360,037 cycles and
 100,000 records / 3,600,037 cycles. Multi-lane hit-set verification passed at
 10,000 and 50,000 records for 8 and 16 lanes across A/B/C. At 50,000 records,
-Approach A/B used 225,108 total cycles (225,000 active) with 8 lanes and
-112,608 (112,500 active) with 16; Approach C used 146,452 (146,344 active)
-and 73,285 (73,177 active), respectively.
+Approach A/B used 237,652 total cycles (237,500 active) with 8 lanes and
+118,902 (118,750 active) with 16; Approach C used 158,993 (158,844 active)
+and 79,576 (79,427 active), respectively.

@@ -38,8 +38,8 @@ docker compose run --build --rm sim
 **Expected result:** Verilator compiles the SystemVerilog RTL and C++
 testbench, runs the simulation, and exits with status `0` with zero
 mismatches against the golden model. The current sample corpus reports
-`[FOUND]` and `[NOT FOUND]` query results and passes 29 records across 36
-queries (1,081 clock cycles), followed by successful 8-lane and 16-lane
+`[FOUND]` and `[NOT FOUND]` query results and passes 29 records across 38
+queries (1,141 clock cycles), followed by successful 8-lane and 16-lane
 multi-mode regressions and host-DMA A/B/C checks.
 
 ## Step 3: Run incremental tests without rebuilding the image
@@ -96,19 +96,19 @@ counts. These are deterministic simulator-cycle estimates, not PCIe bandwidth
 or hardware backpressure measurements.
 
 Latest DMA verification passed with zero hit-set mismatches. All counts below
-include 37 queries (36 corpus queries plus a directed empty-category query);
+include 39 queries (38 corpus queries plus a directed empty-category query);
 Approaches A and B have the same scan work:
 
 | Records | Lanes | Mode | Hits | Compute cycles | DMA transfer cycles | DMA stall cycles | Wall cycles |
 | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| 29 | 8 | A/B | 80 | 296 | 621 | 621 | 917 |
-| 29 | 8 | C | 80 | 252 | 621 | 621 | 873 |
-| 29 | 16 | A/B | 80 | 222 | 617 | 617 | 839 |
-| 29 | 16 | C | 80 | 206 | 617 | 617 | 823 |
-| 50,000 | 8 | A/B | 137,939 | 231,398 | 34,924 | 34,924 | 266,322 |
-| 50,000 | 8 | C | 137,939 | 146,492 | 34,924 | 34,924 | 181,416 |
-| 50,000 | 16 | A/B | 137,939 | 115,773 | 26,300 | 26,300 | 142,073 |
-| 50,000 | 16 | C | 137,939 | 73,325 | 26,300 | 26,300 | 99,625 |
+| 29 | 8 | A/B | 138 | 351 | 661 | 661 | 1,012 |
+| 29 | 8 | C | 138 | 301 | 661 | 661 | 962 |
+| 29 | 16 | A/B | 138 | 273 | 653 | 653 | 926 |
+| 29 | 16 | C | 138 | 251 | 653 | 653 | 904 |
+| 50,000 | 8 | A/B | 237,939 | 243,945 | 59,952 | 59,952 | 303,897 |
+| 50,000 | 8 | C | 237,939 | 159,033 | 59,952 | 59,952 | 218,985 |
+| 50,000 | 16 | A/B | 237,939 | 122,070 | 45,078 | 45,078 | 167,148 |
+| 50,000 | 16 | C | 237,939 | 79,616 | 45,078 | 45,078 | 124,694 |
 
 The 50,000-record upload used 196 descriptors at batch size 256. It reported
 51,568 transfer cycles, 50,000 synchronous bank-load cycles, 1,552 waiting
@@ -245,19 +245,20 @@ golden-model parity, coalesced batch size, and queue wait. Use
 one, hit arrays are omitted by default while the worker still verifies the
 complete hit set against the golden model.
 
-Latest serial 50,000-record benchmark verification: **PASS**, all 84 query executions (42 templates
-on each lane count) had zero golden-model mismatches. Each partial SKU prefix
+Latest serial 50,000-record benchmark verification: **PASS**, all 84 query
+executions (42 templates on each lane count) had zero golden-model mismatches.
+Each partial SKU prefix
 returned 256 hardware-matched records, and both dual-hit queries returned
-exactly two on both lane counts. The 8-lane run reported 221,570 total wall
-cycles and 54,562 DMA transfer cycles; the 16-lane run reported 124,663 total
+exactly two on both lane counts. The 8-lane run reported 221,609 total wall
+cycles and 54,562 DMA transfer cycles; the 16-lane run reported 124,702 total
 wall cycles and 41,070 DMA transfer cycles. Large category-only searches
 returned 12,000, 8,000, and 6,000 hits, and the declared empty category
 completed as an empty C slice.
 
 Latest concurrent 100,000-record benchmark: **PASS**, 84/84 requests had
 golden-model parity across 8 and 16 lanes. The average coalesced batch sizes
-were 6.33 (8 lanes) and 6.81 (16 lanes); average queue wait was 157.340 ms
-and 68.946 ms respectively. The generated report is
+were 6.33 (8 lanes) and 6.81 (16 lanes); average queue wait was 155.829 ms
+and 71.523 ms respectively. The generated report is
 `reports/query_execution_100k_concurrent_summary.md`.
 
 Run strict RTL lint on both comparator and multi-lane tops (including 8- and
@@ -323,26 +324,29 @@ multi-lane binaries accept `--batch-size <records>` to override the 256-record
 default for Approach B.
 
 The RTL uses one synchronous 512-bit record bank per lane, interleaved by
-record index. Each bank has one-cycle read latency, followed by the unchanged
-two-stage comparator. Hit indices are returned as per-lane packed indices.
-`active_cycles` counts scan issue cycles; `total_cycles` includes the pipeline
-drain and completion-report tail; `hit_count` and `batches_completed` reset
-for each search. The 8-lane and 16-lane builds verify each lane's `out_valid`
-alignment every cycle and compare complete hit-index sets. Approach C clamps
-requested bounds to `active_record_count`, treats an empty range as zero scan
-groups, and the testbench checks empty, single-record, oversized, and
+record index. Each bank has one-cycle read latency, followed by the
+comparator's two registered stages. Hit indices are valid-aligned per-lane
+packed indices. `active_cycles` counts scan issue cycles. For nonempty scans,
+`total_cycles` is `active_cycles + 4`: `done` waits until the final comparator
+output has been counted by `hit_count`, then asserts on the following cycle.
+An empty scan completes in one cycle. `hit_count` and `batches_completed` reset
+for each search; batch counts include a trailing partial batch. The 8-lane
+and 16-lane builds verify each lane's `out_valid` alignment every cycle and
+compare complete hit-index sets. Approach C clamps requested bounds to
+`active_record_count`, treats an empty range as zero scan groups, and the
+testbench checks empty, single-record, oversized, unaligned, and
 category-disabled fallback slices back-to-back.
 
 Latest multi-lane verification passed with zero hit-set mismatches:
 
 | Records | Lanes | Approach A/B cycles (active) | Approach C cycles (active) |
 | ---: | ---: | ---: | ---: |
-| 29 | 8 | 252 (144) | 212 (104) |
-| 29 | 16 | 180 (72) | 166 (58) |
-| 10,000 | 8 | 45,108 (45,000) | 29,386 (29,278) |
-| 10,000 | 16 | 22,608 (22,500) | 14,752 (14,644) |
-| 50,000 | 8 | 225,108 (225,000) | 146,452 (146,344) |
-| 50,000 | 16 | 112,608 (112,500) | 73,285 (73,177) |
+| 29 | 8 | 304 (152) | 261 (112) |
+| 29 | 16 | 228 (76) | 211 (62) |
+| 10,000 | 8 | 47,652 (47,500) | 31,927 (31,778) |
+| 10,000 | 16 | 23,902 (23,750) | 16,043 (15,894) |
+| 50,000 | 8 | 237,652 (237,500) | 158,993 (158,844) |
+| 50,000 | 16 | 118,902 (118,750) | 79,576 (79,427) |
 
 These are simulated cycle counts, not post-synthesis timing. Doubling lanes
 roughly halves sweep cycles while doubling comparator instances and 512-bit
@@ -389,13 +393,26 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   hit-index diagnostics and benchmark summaries, `sim/tb_phase1.cpp` for the
   single-lane scoreboard, and `sim/tb_multi_lane.cpp` for multi-lane,
   per-mode hit-set and lane-valid verification. Directed Approach C boundary
-  cases are defined in `sim/multi_lane_boundary_tests.*`.
+  cases are defined in `sim/multi_lane_boundary_tests.*`; the multi-lane
+  bench also checks unaligned slices, final partial batches, and completion
+  after hit-count accumulation.
   `--scale-gen count` uses the selected records CSV (the default component
   corpus) as deterministic synthetic templates.
 
 ## Phase 2 comparison behavior and implementation notes
 
-- The RTL keeps the 512-bit record layout and two registered stages. New
+- The 512-bit record slices are category `[511:496]`, MPN `[495:384]`,
+  param2 `[383:320]`, param1 `[319:256]`, param0 `[255:192]`, SKU `[191:160]`,
+  flags `[159:16]`, and supplier `[15:0]`. `sim/record_codec.cpp` packs bytes
+  little-endian: supplier at bytes 0-1, flags 2-19, SKU 20-23, param0-2
+  24-47, MPN 48-61, and category 62-63. MPN bytes are copied in source order;
+  confirm that this within-field byte order matches the host's intended
+  prefix/mask convention.
+- `multi_lane_engine` accepts a search only while `busy` is low and has no
+  ready or pipeline-enable input; lane results stream continuously on
+  `lane_out_valid`. Keep query/control inputs stable through `done`.
+- The RTL keeps the 512-bit record layout and two registered comparator
+  stages. New
   `category_en`, `sku_en`, `supplier_en`, and `param0_en`/`param1_en`/
   `param2_en` ports pass their respective checks when low. MPN and flags
   remain masked comparisons. SKU uses the same masked-equality operation,
@@ -425,7 +442,12 @@ docker compose run --rm sim ./build/obj_dir/Vrecord_comparator \
   FPGA flow and its device-specific constraints.
 - A bank read is registered for one cycle. The registered bank data/valid then
   enter the comparator's two registered stages; `multi_lane_engine.sv` delays
-  record indices to align with the resulting three-edge issue-to-result path.
+  record indices using the same valid stages to align with the resulting
+  three-edge bank-read-to-result path. Completion waits until all three valid
+  stages are empty and the final output hit count has been accumulated.
+- Lane-to-bank indexing uses constant shifts/masks for power-of-two lane
+  counts; non-power-of-two configurations retain constant division/modulo
+  fallbacks.
 - At the default 50,000-record depth, storage holds 25,600,000 bits (3.2 MB)
   before implementation overhead. The 8-lane configuration uses 6,250 words
   per bank; 16 lanes use 3,125 words per bank. Actual BRAM/URAM counts depend
@@ -446,8 +468,8 @@ Latest Yosys 0.33 `stat` results after `memory_dff; memory_collect`:
 
 | Lanes | Per-bank depth | `$mem_v2` cells | Generic hierarchy cells |
 | ---: | ---: | ---: | ---: |
-| 8 | 6,250 | 8 | 1,390 |
-| 16 | 3,125 | 16 | 2,686 |
+| 8 | 6,250 | 8 | 1,401 |
+| 16 | 3,125 | 16 | 2,705 |
 
 Yosys merged each synchronous bank read-data register into its memory cell.
 The 7 unique, non-fatal warnings (19 occurrences per elaboration) report
@@ -456,12 +478,12 @@ storage itself remains `$mem_v2`. Generic `stat` reports zero mapped memory
 bits at this stage because the memories remain abstract cells. The reported
 cell totals are not FPGA primitive counts.
 
-The generic 50,000-record hierarchy reports also show 294 `$mux` cells at
-8 lanes and 558 at 16 lanes; memories are still abstract `$mem_v2` cells at
+The generic 50,000-record hierarchy reports also show 291 `$mux` cells at
+8 lanes and 555 at 16 lanes; memories are still abstract `$mem_v2` cells at
 that stage. Per-module generic counts are 10 cells per `record_bank` (including
-one `$mem_v2`), 63 for `search_dispatcher`, and 136 per `record_comparator`.
+one `$mem_v2`), 69 for `search_dispatcher`, and 136 per `record_comparator`.
 The comparator count doubles from 8 to 16 instances (1,088 to 2,176 cells).
-The `multi_lane_engine` module reports 176 and 320 cells respectively,
+The `multi_lane_engine` module reports 181 and 333 cells respectively,
 including its submodule instances.
 
 Run the mapped report with:
@@ -477,8 +499,8 @@ to iCE40 LUTs, carry cells, and flip-flops. Latest `synth_ice40` results:
 
 | Lanes | Total cells | Wire bits | `SB_RAM40_4K` | `SB_LUT4` | `SB_CARRY` | `SB_DFF*` family |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 65,009 | 333,912 | 6,656 | 48,348 | 4,158 | 5,847 |
-| 16 | 122,348 | 453,349 | 6,656 | 97,129 | 7,862 | 10,701 |
+| 8 | 65,209 | 334,768 | 6,656 | 48,485 | 4,222 | 5,846 |
+| 16 | 123,635 | 457,740 | 6,656 | 98,391 | 7,888 | 10,700 |
 
 The RAM-block count remains constant because total storage stays at 50,000
 records; doubling lanes increases comparator and control logic. The 6,656
@@ -515,6 +537,6 @@ See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for
 the project architecture, source-of-truth commands, validation expectations,
 and instructions to keep this handoff current as the project changes.
 
-Last recorded container verification: **PASS**, 29 records and 36 queries
-matched the C++ golden model across 1,081 clock cycles. Scale verification also
+Last recorded container verification: **PASS**, 29 records and 38 queries
+matched the C++ golden model across 1,141 clock cycles. Scale verification also
 passed at 10,000 and 100,000 records with zero hit-index mismatches.

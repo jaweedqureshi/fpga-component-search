@@ -6,6 +6,7 @@ module record_bank #(
     input  logic                  rst_n,
     input  logic                  wr_en,
     input  logic [ADDR_WIDTH-1:0] wr_addr,
+    // Each address stores one complete 64-byte packed record.
     input  logic [511:0]          wr_data,
     input  logic                  rd_en,
     input  logic [ADDR_WIDTH-1:0] rd_addr,
@@ -22,7 +23,7 @@ module record_bank #(
             if (wr_en) begin
                 records[wr_addr] <= wr_data;
             end
-            // Registered data and valid reach the comparator together next cycle.
+            // This register is the bank's one-cycle synchronous read stage.
             rd_valid <= rd_en;
             if (rd_en) begin
                 rd_data <= records[rd_addr];

@@ -2,6 +2,9 @@ module record_comparator (
     input  logic         clk,
     input  logic         rst_n,
     input  logic         in_valid,
+    // Packed 64-byte record: category [511:496], MPN [495:384],
+    // IEEE-754 FP64 param2 [383:320], param1 [319:256], param0 [255:192],
+    // SKU [191:160], flags [159:16], and supplier [15:0].
     input  logic [511:0] record_data,
     input  logic         category_en,
     input  logic [15:0]  category_query,

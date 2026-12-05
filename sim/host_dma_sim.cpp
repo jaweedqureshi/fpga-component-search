@@ -488,7 +488,9 @@ DmaCompletion HostDmaSimulator::execute_query(
         dut_.active_cycles != groups) {
         error = "engine active cycle counter disagrees with scan size";
     }
-    if (error.empty() && dut_.total_cycles != dut_.active_cycles + 3) {
+    const auto expected_total_cycles =
+        scan_count == 0 ? 1 : dut_.active_cycles + 4;
+    if (error.empty() && dut_.total_cycles != expected_total_cycles) {
         error = "engine total cycle counter disagrees with its pipeline drain";
     }
     if (!error.empty()) {

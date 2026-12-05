@@ -202,6 +202,26 @@ std::uint64_t expected_active_cycles(std::uint32_t scan_start,
            kLaneCount;
 }
 
+std::uint64_t expected_total_cycles(std::uint64_t active_cycles,
+                                    std::uint32_t scan_count) {
+    return scan_count == 0 ? 1 : active_cycles + 4;
+}
+
+phase1::Query make_unfiltered_query() {
+    phase1::Query query;
+    query.query_id = "RTL-UNFILTERED";
+    query.category_en = false;
+    query.sku_en = false;
+    query.sku_mask = 0;
+    query.supplier_en = false;
+    query.dual_hit_en = false;
+    query.param_en.fill(false);
+    query.mpn_mask.fill(0);
+    query.flags_value.fill(0);
+    query.flags_mask.fill(0);
+    return query;
+}
+
 SearchResult run_search(Vmulti_lane_engine& dut,
                         const phase1::Query& query,
                         std::uint8_t mode,
@@ -262,6 +282,21 @@ SearchResult run_search(Vmulti_lane_engine& dut,
             }
         }
         if (dut.done) {
+            if (dut.busy && result.error.empty()) {
+                result.error = "engine asserted done while busy";
+            }
+            if (dut.lane_out_valid != 0 && result.error.empty()) {
+                result.error = "engine asserted done before the output drained";
+            }
+            if (dut.hit_count != result.actual.size() &&
+                result.error.empty()) {
+                result.error = "engine asserted done before hit_count settled";
+            }
+            tick(dut);
+            if ((dut.done || dut.lane_out_valid != 0) &&
+                result.error.empty()) {
+                result.error = "done or lane validity was not a one-cycle result";
+            }
             break;
         }
         if (cycle + 1 == cycle_limit) {
@@ -332,7 +367,9 @@ bool run_mode_suite(Vmulti_lane_engine& dut,
         query_pass = query_pass &&
                      result.active_cycles == expected_active;
         query_pass = query_pass &&
-                     result.total_cycles == result.active_cycles + 3;
+                     result.total_cycles ==
+                         expected_total_cycles(result.active_cycles,
+                                               scan_count);
         query_pass = query_pass &&
                      result.batches_completed == expected_batches;
 
@@ -405,7 +442,8 @@ bool run_approach_c_case(Vmulti_lane_engine& dut,
         result.error.empty() && result.actual == expected &&
         result.hit_count == result.actual.size() &&
         result.active_cycles == expected_active &&
-        result.total_cycles == result.active_cycles + 3 &&
+        result.total_cycles ==
+            expected_total_cycles(result.active_cycles, effective_count) &&
         result.batches_completed == 0;
 
     std::cout << (passed ? "[PASS] " : "[FAIL] ")
@@ -413,6 +451,83 @@ bool run_approach_c_case(Vmulti_lane_engine& dut,
               << case_name << " records=" << effective_count
               << " hits=" << result.hit_count
               << " active_cycles=" << result.active_cycles;
+    if (!passed) {
+        std::cout << " error="
+                  << (result.error.empty() ? "result/counter mismatch"
+                                           : result.error);
+        std::cout << '\n';
+        report_difference(expected, result.actual);
+    } else {
+        std::cout << '\n';
+    }
+    return passed;
+}
+
+bool run_unaligned_slice_case(Vmulti_lane_engine& dut,
+                              const std::vector<phase1::Record>& records,
+                              std::uint32_t batch_size) {
+    const auto slice_start = static_cast<std::uint32_t>(
+        records.size() > 3 ? 3 : (records.size() > 1 ? 1 : 0));
+    const auto slice_count = static_cast<std::uint32_t>(
+        std::min<std::size_t>(13, records.size() - slice_start));
+    const auto query = make_unfiltered_query();
+    const auto expected =
+        expected_hits(records, query, slice_start, slice_count);
+    const auto result =
+        run_search(dut, query, 2, static_cast<std::uint32_t>(records.size()),
+                   slice_start, slice_count, batch_size);
+    const auto expected_active =
+        expected_active_cycles(slice_start, slice_count);
+    const bool passed =
+        result.error.empty() && result.actual == expected &&
+        result.hit_count == expected.size() &&
+        result.active_cycles == expected_active &&
+        result.total_cycles ==
+            expected_total_cycles(expected_active, slice_count) &&
+        result.batches_completed == 0;
+
+    std::cout << (passed ? "[PASS] " : "[FAIL] ")
+              << "lanes=" << kLaneCount
+              << " mode=C boundary=unaligned-start-end"
+              << " start=" << slice_start << " count=" << slice_count
+              << " hits=" << result.hit_count
+              << " total_cycles=" << result.total_cycles;
+    if (!passed) {
+        std::cout << " error="
+                  << (result.error.empty() ? "result/counter mismatch"
+                                           : result.error);
+        std::cout << '\n';
+        report_difference(expected, result.actual);
+    } else {
+        std::cout << '\n';
+    }
+    return passed;
+}
+
+bool run_batch_remainder_case(Vmulti_lane_engine& dut,
+                              const std::vector<phase1::Record>& records) {
+    const auto batch_size = static_cast<std::uint32_t>(kLaneCount + 1);
+    const auto query = make_unfiltered_query();
+    const auto record_count = static_cast<std::uint32_t>(records.size());
+    const auto expected = expected_hits(records, query, 0, record_count);
+    const auto result =
+        run_search(dut, query, 1, record_count, 0, record_count, batch_size);
+    const auto expected_active = expected_active_cycles(0, record_count);
+    const auto expected_batches =
+        (record_count + batch_size - 1) / batch_size;
+    const bool passed =
+        result.error.empty() && result.actual == expected &&
+        result.hit_count == expected.size() &&
+        result.active_cycles == expected_active &&
+        result.total_cycles ==
+            expected_total_cycles(expected_active, record_count) &&
+        result.batches_completed == expected_batches;
+
+    std::cout << (passed ? "[PASS] " : "[FAIL] ")
+              << "lanes=" << kLaneCount
+              << " mode=B boundary=partial-final-batch"
+              << " records=" << record_count << " batch_size=" << batch_size
+              << " batches=" << result.batches_completed;
     if (!passed) {
         std::cout << " error="
                   << (result.error.empty() ? "result/counter mismatch"
@@ -492,6 +607,9 @@ int run(int argc, char** argv) {
                                 options.batch_size) &&
                  passed;
     }
+    passed = run_unaligned_slice_case(dut, stored, options.batch_size) &&
+             passed;
+    passed = run_batch_remainder_case(dut, stored) && passed;
     for (const auto& test_case :
          phase1::make_approach_c_boundary_cases(stored)) {
         passed = run_approach_c_case(

@@ -20,6 +20,9 @@ module search_dispatcher #(
 );
     localparam logic [INDEX_WIDTH-1:0] LANE_COUNT = NUM_LANES;
     localparam logic [INDEX_WIDTH:0] LANE_COUNT_EXT = {1'b0, LANE_COUNT};
+    localparam bit LANES_ARE_POWER_OF_TWO =
+        (NUM_LANES > 0) && ((NUM_LANES & (NUM_LANES - 1)) == 0);
+    localparam int LANE_SHIFT = (NUM_LANES > 1) ? $clog2(NUM_LANES) : 0;
 
     logic [INDEX_WIDTH:0] groups_remaining;
     logic [INDEX_WIDTH:0] slot_count;
@@ -31,6 +34,44 @@ module search_dispatcher #(
     logic [INDEX_WIDTH-1:0] batch_size_latched;
     logic [INDEX_WIDTH-1:0] records_to_batch_end;
     logic [1:0] mode_latched;
+
+    // Constant branches become masks/shifts for power-of-two lane counts;
+    // other counts use constant modulo/division.
+    function automatic logic [INDEX_WIDTH-1:0] lane_remainder(
+        input logic [INDEX_WIDTH-1:0] value
+    );
+        if (LANES_ARE_POWER_OF_TWO) begin
+            lane_remainder = value & INDEX_WIDTH'(NUM_LANES - 1);
+        end else begin
+            lane_remainder = value % INDEX_WIDTH'(NUM_LANES);
+        end
+    endfunction
+
+    function automatic logic [INDEX_WIDTH-1:0] aligned_lane_base(
+        input logic [INDEX_WIDTH-1:0] value
+    );
+        if (LANES_ARE_POWER_OF_TWO) begin
+            aligned_lane_base = (value >> LANE_SHIFT) << LANE_SHIFT;
+        end else begin
+            aligned_lane_base =
+                (value / INDEX_WIDTH'(NUM_LANES)) *
+                INDEX_WIDTH'(NUM_LANES);
+        end
+    endfunction
+
+    function automatic logic [INDEX_WIDTH:0] groups_for_slots(
+        input logic [INDEX_WIDTH:0] slots
+    );
+        logic [INDEX_WIDTH:0] rounded_slots;
+        begin
+            rounded_slots = slots + LANE_COUNT_EXT - 1'b1;
+            if (LANES_ARE_POWER_OF_TWO) begin
+                groups_for_slots = rounded_slots >> LANE_SHIFT;
+            end else begin
+                groups_for_slots = rounded_slots / LANE_COUNT_EXT;
+            end
+        end
+    endfunction
 
     always_comb begin
         if (search_mode == 2'b10) begin
@@ -50,13 +91,12 @@ module search_dispatcher #(
             requested_count = active_record_count;
         end
 
-        start_offset = requested_start % LANE_COUNT;
+        start_offset = lane_remainder(requested_start);
         slot_count = {1'b0, start_offset} + {1'b0, requested_count};
         if (requested_count == 0) begin
             group_count = '0;
         end else begin
-            group_count =
-                (slot_count + LANE_COUNT_EXT - 1'b1) / LANE_COUNT_EXT;
+            group_count = groups_for_slots(slot_count);
         end
         normalized_batch_size =
             (batch_size < LANE_COUNT) ? LANE_COUNT : batch_size;
@@ -81,8 +121,7 @@ module search_dispatcher #(
             if (start && !scan_active) begin
                 scan_start <= requested_start;
                 scan_end <= requested_start + requested_count;
-                scan_base <=
-                    (requested_start / NUM_LANES) * NUM_LANES;
+                scan_base <= aligned_lane_base(requested_start);
                 groups_remaining <= group_count;
                 batches_completed <= '0;
                 batch_size_latched <= normalized_batch_size;
@@ -94,14 +133,23 @@ module search_dispatcher #(
             end else if (scan_active) begin
                 if (mode_latched == 2'b01) begin
                     if (group_record_count >= records_to_batch_end) begin
-                        batches_completed <= batches_completed + 1'b1;
+                        if ((groups_remaining == 1) &&
+                            (group_record_count > records_to_batch_end)) begin
+                            // Count both the final full batch and its nonempty
+                            // trailing partial batch.
+                            batches_completed <=
+                                batches_completed + INDEX_WIDTH'(2);
+                        end else begin
+                            batches_completed <= batches_completed + 1'b1;
+                        end
                         records_to_batch_end <=
                             batch_size_latched -
                             (group_record_count - records_to_batch_end);
                     end else begin
                         records_to_batch_end <=
                             records_to_batch_end - group_record_count;
-                        if (groups_remaining == 1) begin
+                        if ((groups_remaining == 1) &&
+                            (group_record_count != 0)) begin
                             batches_completed <= batches_completed + 1'b1;
                         end
                     end

@@ -49,7 +49,9 @@ module multi_lane_engine #(
         (MEM_DEPTH + NUM_LANES - 1) / NUM_LANES;
     localparam int BANK_ADDR_WIDTH =
         (BANK_DEPTH <= 1) ? 1 : $clog2(BANK_DEPTH);
-    localparam logic [INDEX_WIDTH-1:0] LANE_COUNT = NUM_LANES;
+    localparam bit LANES_ARE_POWER_OF_TWO =
+        (NUM_LANES > 0) && ((NUM_LANES & (NUM_LANES - 1)) == 0);
+    localparam int LANE_SHIFT = (NUM_LANES > 1) ? $clog2(NUM_LANES) : 0;
 
     logic [NUM_LANES-1:0] bank_wr_en;
     logic [NUM_LANES-1:0] bank_rd_en;
@@ -61,6 +63,9 @@ module multi_lane_engine #(
     logic [INDEX_WIDTH-1:0] index_at_bank [0:NUM_LANES-1];
     logic [INDEX_WIDTH-1:0] index_after_bank [0:NUM_LANES-1];
     logic [INDEX_WIDTH-1:0] index_after_compare [0:NUM_LANES-1];
+    // Mirrors the comparator's first registered valid stage for index timing
+    // and completion drain detection.
+    logic [NUM_LANES-1:0] compare_stage1_valid;
     logic [INDEX_WIDTH-1:0] scan_base;
     logic [INDEX_WIDTH-1:0] scan_start;
     logic [INDEX_WIDTH-1:0] scan_end;
@@ -68,8 +73,32 @@ module multi_lane_engine #(
     logic scan_active;
     logic scan_done;
     logic dispatcher_start;
-    logic [1:0] drain_cycles;
+    logic scan_finished_pending;
+    logic pipeline_empty;
     logic [63:0] hit_increment;
+
+    // Constant branches become masks/shifts for power-of-two lane counts;
+    // other counts use constant modulo/division.
+    function automatic logic [INDEX_WIDTH-1:0] record_lane(
+        input logic [INDEX_WIDTH-1:0] record_index
+    );
+        if (LANES_ARE_POWER_OF_TWO) begin
+            record_lane = record_index & INDEX_WIDTH'(NUM_LANES - 1);
+        end else begin
+            record_lane = record_index % INDEX_WIDTH'(NUM_LANES);
+        end
+    endfunction
+
+    function automatic logic [INDEX_WIDTH-1:0] bank_word_index(
+        input logic [INDEX_WIDTH-1:0] record_index
+    );
+        if (LANES_ARE_POWER_OF_TWO) begin
+            bank_word_index = record_index >> LANE_SHIFT;
+        end else begin
+            bank_word_index =
+                record_index / INDEX_WIDTH'(NUM_LANES);
+        end
+    endfunction
 
     always_comb begin
         group_record_count = '0;
@@ -77,16 +106,16 @@ module multi_lane_engine #(
             lane_record_index[lane] = scan_base + lane;
             bank_wr_en[lane] =
                 load_en && (load_index < MEM_DEPTH) &&
-                ((load_index % NUM_LANES) == lane);
+                (record_lane(load_index) == INDEX_WIDTH'(lane));
             bank_wr_addr[lane] =
-                BANK_ADDR_WIDTH'(load_index / LANE_COUNT);
+                BANK_ADDR_WIDTH'(bank_word_index(load_index));
             bank_rd_en[lane] =
                 scan_active &&
                 (lane_record_index[lane] >= scan_start) &&
                 (lane_record_index[lane] < scan_end) &&
                 (lane_record_index[lane] < MEM_DEPTH);
             bank_rd_addr[lane] =
-                BANK_ADDR_WIDTH'(lane_record_index[lane] / LANE_COUNT);
+                BANK_ADDR_WIDTH'(bank_word_index(lane_record_index[lane]));
             if (bank_rd_en[lane]) begin
                 group_record_count = group_record_count + 1'b1;
             end
@@ -94,13 +123,17 @@ module multi_lane_engine #(
 
         hit_increment = '0;
         for (int lane = 0; lane < NUM_LANES; lane++) begin
-            if (lane_out_match[lane]) begin
+            if (lane_out_valid[lane] && lane_out_match[lane]) begin
                 hit_increment = hit_increment + 1'b1;
             end
         end
     end
 
     assign dispatcher_start = start_search && !busy;
+    // Do not complete until every bank/comparator valid stage has drained.
+    assign pipeline_empty =
+        !(|bank_rd_valid) && !(|compare_stage1_valid) &&
+        !(|lane_out_valid);
 
     search_dispatcher #(
         .NUM_LANES(NUM_LANES),
@@ -139,7 +172,8 @@ module multi_lane_engine #(
             .rd_data(bank_rd_data[lane])
         );
 
-        // The bank's registered output precedes the comparator's two stages.
+        // One bank cycle plus two comparator stages yields three cycles from
+        // bank_rd_en to lane_out_valid/lane_out_match.
         record_comparator comparator (
             .clk(clk),
             .rst_n(rst_n),
@@ -181,6 +215,7 @@ module multi_lane_engine #(
                 index_after_bank[lane] <= '0;
                 index_after_compare[lane] <= '0;
             end
+            compare_stage1_valid <= '0;
         end else begin
             for (int lane = 0; lane < NUM_LANES; lane++) begin
                 if (bank_rd_en[lane]) begin
@@ -189,8 +224,11 @@ module multi_lane_engine #(
                 if (bank_rd_valid[lane]) begin
                     index_after_bank[lane] <= index_at_bank[lane];
                 end
-                index_after_compare[lane] <= index_after_bank[lane];
+                if (compare_stage1_valid[lane]) begin
+                    index_after_compare[lane] <= index_after_bank[lane];
+                end
             end
+            compare_stage1_valid <= bank_rd_valid;
         end
     end
 
@@ -198,7 +236,7 @@ module multi_lane_engine #(
         if (!rst_n) begin
             busy <= 1'b0;
             done <= 1'b0;
-            drain_cycles <= '0;
+            scan_finished_pending <= 1'b0;
             total_cycles <= '0;
             active_cycles <= '0;
             hit_count <= '0;
@@ -207,7 +245,7 @@ module multi_lane_engine #(
 
             if (dispatcher_start) begin
                 busy <= 1'b1;
-                drain_cycles <= '0;
+                scan_finished_pending <= 1'b0;
                 total_cycles <= '0;
                 active_cycles <= '0;
                 hit_count <= '0;
@@ -221,13 +259,12 @@ module multi_lane_engine #(
                 hit_count <= hit_count + hit_increment;
 
                 if (scan_done) begin
-                    drain_cycles <= 2;
-                end else if (drain_cycles != 0) begin
-                    drain_cycles <= drain_cycles - 1'b1;
-                    if (drain_cycles == 1) begin
-                        busy <= 1'b0;
-                        done <= 1'b1;
-                    end
+                    scan_finished_pending <= 1'b1;
+                end
+                if ((scan_done || scan_finished_pending) && pipeline_empty) begin
+                    busy <= 1'b0;
+                    done <= 1'b1;
+                    scan_finished_pending <= 1'b0;
                 end
             end
         end
